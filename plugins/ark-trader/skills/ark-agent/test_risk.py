@@ -725,3 +725,16 @@ class TestLampStateMalformedRow(unittest.TestCase):
         ind = {**LAMP_INDUSTRY, "heating_codes": "6274"}
         s = risk.lamp_state("2383", {"2383": {"tiers": [], "suggest_qty": 0}}, ind)
         self.assertEqual(s["state"], risk.LAMP_UNKNOWN)
+
+
+class TestBreakerFromEnv(unittest.TestCase):
+    """ARK_BREAKER=off：關掉帳戶級熔斷（個人設定），預設不動"""
+
+    def test_預設不覆寫(self):
+        self.assertEqual(risk.breaker_from_env({}), {})
+        self.assertEqual(risk.breaker_from_env({"ARK_BREAKER": "on"}), {})
+
+    def test_off時任何回撤都不熔斷(self):
+        cfg = {**risk.DEFAULTS, **risk.breaker_from_env({"ARK_BREAKER": "OFF"})}
+        self.assertEqual(equity.breaker_level(-0.99, cfg["breaker_l1"], cfg["breaker_l2"]),
+                         equity.NONE)
