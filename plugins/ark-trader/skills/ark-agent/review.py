@@ -180,7 +180,8 @@ def rule_performance(cases, horizon):
     buckets = {}
 
     def slot(rule_id):
-        return buckets.setdefault(rule_id, {"days": set(), "returns": [], "excess": []})
+        return buckets.setdefault(rule_id, {"days": set(), "weeks": set(),
+                                            "returns": [], "excess": []})
 
     for case in cases:
         day_rules = case.get("rules_applied") or []
@@ -192,6 +193,7 @@ def rule_performance(cases, horizon):
                 s = slot(rule_id)
                 s["days"].add(case["date"])
                 if h.get("return_adj") is not None:
+                    s["weeks"].add(dt.date.fromisoformat(case["date"]).isocalendar()[:2])
                     s["returns"].append(h["return_adj"])
                     if h.get("excess") is not None:
                         s["excess"].append(h["excess"])
@@ -204,6 +206,7 @@ def rule_performance(cases, horizon):
 
     return {rule_id: {"n_decisions": len(s["days"]),
                       "n_evaluated": len(s["returns"]),
+                      "n_weeks": len(s["weeks"]),
                       "avg_return": mean(s["returns"]),
                       "win_rate": share_positive(s["returns"]),
                       "avg_excess": mean(s["excess"]),
@@ -311,19 +314,37 @@ def render(cases, perf, horizon):
 
     if perf:
         out.append(f"\n\n## 準則損益歸因（T+{horizon}）")
-        out.append("  準則      採用天數  已評筆數   勝率     平均報酬     平均超額  超額為正")
-
-        def pct(v, spec):
-            return format(v, spec) if v is not None else "-"
-
-        for rule_id, p in sorted(perf.items()):
-            out.append(f"  {rule_id:<10}{p['n_decisions']:>6}{p['n_evaluated']:>10}"
-                       f"{pct(p['win_rate'], '.0%'):>8}{pct(p['avg_return'], '+.2%'):>12}"
-                       f"{pct(p['avg_excess'], '+.2%'):>12}"
-                       f"{pct(p['excess_win_rate'], '.0%'):>10}")
+        out += _perf_table(perf)
     else:
         out.append("\n\n（尚無決策標記採用準則——準則損益歸因需要 decision "
                    "帶 rules_applied 欄位）")
+    return "\n".join(out)
+
+
+def _perf_table(perf):
+    def pct(v, spec):
+        return format(v, spec) if v is not None else "-"
+
+    out = ["  準則      採用天數  已評筆數  跨週   勝率     平均報酬     平均超額  超額為正"]
+    for rule_id, p in sorted(perf.items()):
+        out.append(f"  {rule_id:<10}{p['n_decisions']:>6}{p['n_evaluated']:>10}"
+                   f"{p.get('n_weeks', 0):>6}"
+                   f"{pct(p['win_rate'], '.0%'):>8}{pct(p['avg_return'], '+.2%'):>12}"
+                   f"{pct(p['avg_excess'], '+.2%'):>12}"
+                   f"{pct(p['excess_win_rate'], '.0%'):>10}")
+    return out
+
+
+CUMULATIVE_HORIZONS = (5, 20)
+
+
+def render_cumulative(cases, first, until):
+    """自第一筆決策起的累計歸因：準則升降級依這一段（門檻見 prompts/review.md），
+    本週那一段只看得到幾筆 T+5。"""
+    out = [f"\n\n## 累計準則歸因（{first} ～ {until}，升降級依這一段）"]
+    for h in CUMULATIVE_HORIZONS:
+        out.append(f"\n### T+{h}")
+        out += _perf_table(rule_performance(cases, h))
     return "\n".join(out)
 
 
@@ -402,7 +423,9 @@ def main():
 
     codes = sorted({o["code"] for e in entries if e.get("type") == "decision"
                     for o in e.get("orders", [])} | {packet_mod.BENCHMARK})
-    start = (dt.date.fromisoformat(since) - dt.timedelta(days=7)).isoformat()
+    first = min(e["date"] for e in entries if e.get("type") == "decision")
+    # 累計歸因要從第一筆決策起的價格；快取只補末日之後，成本不隨歷史變長
+    start = (dt.date.fromisoformat(min(since, first)) - dt.timedelta(days=7)).isoformat()
     today = dt.date.today().isoformat()
     gaps = {}
     if args.offline:
@@ -422,15 +445,20 @@ def main():
     contexts = {d: build_context(pk, load_envelope(d)) for d, pk in packets.items()}
     cases = cases_from(entries, report, since, until, contexts)
     perf = rule_performance(cases, args.horizon)
+    all_cases = cases_from(entries, report, first, until, contexts)
     if args.json:
         text = json.dumps({"since": since, "until": until, "cases": cases,
-                           "rule_performance": perf, "price_gaps": gaps},
+                           "rule_performance": perf, "price_gaps": gaps,
+                           "cumulative": {"since": first, **{
+                               f"T+{h}": rule_performance(all_cases, h)
+                               for h in CUMULATIVE_HORIZONS}}},
                           ensure_ascii=False, indent=2)
     else:
         text = ((price_gaps_line(gaps) + "\n\n" if gaps else "")
                 + satellite_evaluated_line(report) + "\n\n"
                 + f"複盤區間 {since} ～ {until}　案例 {len(cases)} 則\n"
-                + render(cases, perf, args.horizon))
+                + render(cases, perf, args.horizon)
+                + render_cumulative(all_cases, first, until))
     if args.out:
         with open(args.out, "w", encoding="utf-8") as fh:
             fh.write(text + "\n")
