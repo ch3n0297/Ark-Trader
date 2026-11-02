@@ -142,6 +142,62 @@ class TestFetchDaily(unittest.TestCase):
             self.assertEqual(bars, [])
 
 
+class TestIncompleteBars(unittest.TestCase):
+    """盤中抓的日K 不完整（0050 每天 10:00 被抓、之後只查單日，10/28～10/30 收盤價
+    與成交量一直停在 10:00 快照）。標 final，未完整的下次查詢一定重抓。"""
+
+    MORNING_0804 = dt.datetime(2026, 8, 4, 10, 0)
+    MORNING_0805 = dt.datetime(2026, 8, 5, 10, 0)
+
+    def kb(self):
+        return SimpleNamespace(ts=TS, Open=OPEN, High=HIGH, Low=LOW, Close=CLOSE, Volume=VOL)
+
+    def test_盤中抓的當日標未完整_之前的日子標完整(self):
+        with tempfile.TemporaryDirectory() as d:
+            market.fetch_daily(FakeApi(self.kb()), "2330", "2026-08-03", "2026-08-04", d,
+                               now=self.MORNING_0804)
+            final = {b["date"]: b["final"] for b in market.load_cache("2330", d)}
+            self.assertEqual(final, {"2026-08-03": True, "2026-08-04": False})
+
+    def test_收盤後抓的當日標完整(self):
+        with tempfile.TemporaryDirectory() as d:
+            market.fetch_daily(FakeApi(self.kb()), "2330", "2026-08-04", "2026-08-04", d,
+                               now=dt.datetime(2026, 8, 4, 14, 30))
+            self.assertTrue(market.load_cache("2330", d)[-1]["final"])
+
+    def test_隔天只查當日_也會重抓昨天未完整的那根(self):
+        """bug 重現：packet 每天以 (今日, 今日) 查 0050，昨天 10:00 的那根從此不被覆蓋"""
+        with tempfile.TemporaryDirectory() as d:
+            market.save_cache("2330", [{"date": "2026-08-03", "close": 999.0, "volume": 1,
+                                        "final": False}], d)
+            api = FakeApi(self.kb())
+            market.fetch_daily(api, "2330", "2026-08-04", "2026-08-04", d,
+                               now=self.MORNING_0805)
+            self.assertEqual(api.calls[0][1], "2026-08-03")
+            bar = market.load_cache("2330", d)[0]
+            self.assertEqual((bar["close"], bar["final"]), (101.5, True))
+
+    def test_查昨天時快取已有今天_仍重抓未完整的昨天(self):
+        """隔天對帳以 (昨日, 昨日) 查：快取末日是今天，原本會直接回昨天的盤中快照"""
+        with tempfile.TemporaryDirectory() as d:
+            market.save_cache("2330", [{"date": "2026-08-03", "close": 999.0, "final": False},
+                                       {"date": "2026-08-04", "close": 999.0, "final": False}], d)
+            api = FakeApi(self.kb())
+            bars = market.fetch_daily(api, "2330", "2026-08-03", "2026-08-03", d,
+                                      now=self.MORNING_0804)
+            self.assertEqual(api.calls[0][1:], ("2026-08-03", "2026-08-03"))
+            self.assertEqual(bars[0]["close"], 101.5)
+
+    def test_都完整就不打API(self):
+        with tempfile.TemporaryDirectory() as d:
+            market.save_cache("2330", [{"date": "2026-08-03", "close": 101.5, "final": True},
+                                       {"date": "2026-08-04", "close": 106.2, "final": True}], d)
+            api = FakeApi(self.kb())
+            market.fetch_daily(api, "2330", "2026-08-03", "2026-08-03", d,
+                               now=self.MORNING_0805)
+            self.assertEqual(api.calls, [])
+
+
 class TestQuotesFromSnapshots(unittest.TestCase):
     def test_整理成以代號為鍵(self):
         snap = SimpleNamespace(code="2330", open=2360.0, high=2385.0, low=2350.0,

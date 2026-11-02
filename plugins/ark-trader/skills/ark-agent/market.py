@@ -88,13 +88,30 @@ def save_cache(code, bars, directory=PRICE_DIR):
     return path
 
 
-def fetch_daily(api, code, start, end, directory=PRICE_DIR):
+# 收盤 13:30，留緩衝；此後抓到的當日K 才算完整
+FINAL_AFTER = dt.time(14, 0)
+
+
+def is_final(date, now):
+    """`now` 抓到的 `date` 日K 是否完整（收盤後或隔天以後才抓）。"""
+    today = now.date().isoformat()
+    return date < today or (date == today and now.time() >= FINAL_AFTER)
+
+
+def fetch_daily(api, code, start, end, directory=PRICE_DIR, now=None):
     """取 [start, end] 的日K。走快取，只補快取末日（含）之後的區間。
 
-    快取末日重抓而非跳過：當時抓的那天可能只有半天資料。
+    快取末日重抓而非跳過：當時抓的那天可能只有半天資料。另外每根標 `final`，
+    `final` 為 False（盤中抓的）的日子不論查哪段都從它重抓——只靠「重抓末日」的話，
+    隔天以 (今日, 今日) 查時昨天那根會被跳過、永遠停在盤中快照。沒有 `final` 的
+    舊快取視為完整。
     """
+    now = now or dt.datetime.now()
     cached = load_cache(code, directory)
     fetch_start = max(start, cached[-1]["date"]) if cached else start
+    pending = [b["date"] for b in cached if b.get("final") is False and b["date"] <= end]
+    if pending:
+        fetch_start = min(fetch_start, pending[0])
     if cached and fetch_start > end:
         # 快取末日已越過 end：區間內都是收盤後的完整日K，直接回快取。
         # Shioaji 對 start > end 回 400——packet 先抓到今日、settle_previous
@@ -104,6 +121,7 @@ def fetch_daily(api, code, start, end, directory=PRICE_DIR):
     kb = api.kbars(contract, start=fetch_start, end=end)
     fresh = daily_from_kbars(list(kb.ts), list(kb.Open), list(kb.High),
                              list(kb.Low), list(kb.Close), list(kb.Volume))
+    fresh = [{**b, "final": is_final(b["date"], now)} for b in fresh]
     merged = merge_daily(cached, fresh)
     save_cache(code, merged, directory)
     return [b for b in merged if start <= b["date"] <= end]
