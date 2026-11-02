@@ -483,3 +483,35 @@ class TestFetchPrices(unittest.TestCase):
         line = review.price_gaps_line({"2059": "抓取失敗：Timeout"})
         for needle in ("不完整", "快取", "2059", "pending"):
             self.assertIn(needle, line)
+
+
+class TestCumulativeAttribution(unittest.TestCase):
+    """升降級門檻看累計 T+20（至少 30 筆、跨 4 週），每週報告只有本週 T+5 判斷不了"""
+
+    @staticmethod
+    def case(date, ret, excess, horizon=20):
+        return {"date": date, "rules_applied": ["R-002"],
+                "orders": [{"code": "0056",
+                            "horizons": {horizon: {"return_adj": ret, "excess": excess}}}]}
+
+    def test_跨週數只算已評的單(self):
+        cases = [self.case("2026-09-01", 0.01, 0.01),      # 週一
+                 self.case("2026-09-03", 0.01, 0.01),      # 同週
+                 self.case("2026-09-08", 0.01, 0.01),      # 下一週
+                 {"date": "2026-09-15", "rules_applied": ["R-002"],
+                  "orders": [{"code": "0056", "horizons": {}}]}]   # 未到期
+        perf = review.rule_performance(cases, horizon=20)
+        self.assertEqual(perf["R-002"]["n_weeks"], 2)
+        self.assertEqual(perf["R-002"]["n_evaluated"], 3)
+
+    def test_累計段同時列T5與T20並含跨週欄(self):
+        cases = [self.case("2026-09-01", 0.02, 0.01, horizon=5) | {"orders": [
+            {"code": "0056", "horizons": {5: {"return_adj": 0.02, "excess": 0.01},
+                                          20: {"return_adj": -0.01, "excess": -0.02}}}]}]
+        text = review.render_cumulative(cases, "2026-08-11", "2026-10-30")
+        self.assertIn("累計準則歸因", text)
+        self.assertIn("2026-08-11", text)
+        self.assertIn("T+5", text)
+        self.assertIn("T+20", text)
+        self.assertIn("跨週", text)
+        self.assertIn("-2.00%", text)                    # T+20 的超額有印出來
