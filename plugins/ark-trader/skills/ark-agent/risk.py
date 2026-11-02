@@ -290,6 +290,15 @@ def lamp_exit_scope_from_env(env=None):
     return sorted({c.strip() for c in raw.split(",") if c.strip()})
 
 
+def breaker_from_env(env=None):
+    """ARK_BREAKER=off：關掉帳戶級熔斷（L1 停買／L2 停機），風控只靠 ARK 紀律與個股桶規則。
+    個人設定，通用預設不關；回傳要覆寫進 config 的門檻（無限大＝永不觸發）。"""
+    raw = ((env if env is not None else os.environ).get("ARK_BREAKER") or "").strip()
+    if raw.lower() == "off":
+        return {"breaker_l1": float("inf"), "breaker_l2": float("inf")}
+    return {}
+
+
 def lamp_exits(lamps, positions, scope):
     """確認無燈號且在適用範圍內的個股桶部位 → 必須整筆賣出。未知一律不列入。"""
     if scope == "off":
@@ -572,7 +581,8 @@ def main():
                          satellite_exits=load_exits(), calendar=calendar, today=date,
                          effective_max_names=effective,
                          max_names_history=past_raws + [pk["discipline"]["max_names"]],
-                         config={**DEFAULTS, "lamp_exit_scope": lamp_exit_scope_from_env()},
+                         config={**DEFAULTS, "lamp_exit_scope": lamp_exit_scope_from_env(),
+                                 **breaker_from_env()},
                          gates=gates_cfg)
     if gates_warning:
         env["warnings"] = [gates_warning]

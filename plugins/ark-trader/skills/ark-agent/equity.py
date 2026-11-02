@@ -132,7 +132,8 @@ def main():
 
     points = load_points()
     dd = drawdown(points)
-    level = breaker_level(dd, risk.DEFAULTS["breaker_l1"], risk.DEFAULTS["breaker_l2"])
+    cfg = {**risk.DEFAULTS, **risk.breaker_from_env()}
+    level = breaker_level(dd, cfg["breaker_l1"], cfg["breaker_l2"])
     print(f"✅ {date} 淨值 {point['total']:,.0f}"
           f"（持股 {stock:,.0f}＋現金 {balance:,.0f}＋未交割 {pending:,.0f}）")
     print(f"   峰值 {peak(points):,.0f}｜回撤 {dd:.2%}｜熔斷 {level}"
