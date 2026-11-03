@@ -399,6 +399,8 @@ class TestHolidaySkip(unittest.TestCase):
             return packet_rc if args[0].endswith("packet.py") else 0
         with mock.patch.object(daily, "run", fake_run), \
              mock.patch.object(daily, "notify", lambda *a, **k: None), \
+             mock.patch.object(daily.time, "sleep", lambda s: None), \
+             mock.patch.object(daily, "in_window", return_value=True), \
              mock.patch.object(daily, "ask_model") as model:
             rc = daily._decide_steps("decide", "2026-10-09", "simulation", True, None)
         return rc, calls, model
@@ -412,6 +414,7 @@ class TestHolidaySkip(unittest.TestCase):
     def test_決策包其他失敗仍是故障(self):
         rc, calls, model = self.steps(1)
         self.assertEqual(rc, 1)
+        self.assertEqual(calls, ["packet.py"] * (1 + len(daily.PACKET_RETRY_MINUTES)))
         model.assert_not_called()
 
 
@@ -839,3 +842,64 @@ class TestKeychainApiKey(unittest.TestCase):
              mock.patch.object(daily.subprocess, "run", return_value=mock.Mock(returncode=0)):
             self.assertEqual(daily.check("simulation"), 1)
         self.assertIn("Keychain", notes[-1])
+
+
+class TestPacketRetry(unittest.TestCase):
+    """2026-11-03：方舟伺服器「系統異常」讓布局自選頁 10:00 載不出來，決策包失敗後整天沒交易，
+    13:24 再跑就好了；通知只寫「決策包產生失敗」，看不出原因。"""
+
+    TRACE = ("刷新布局自選（策略 › ETF價值區）…\n"
+             "Traceback (most recent call last):\n"
+             '  File "ark.py", line 377, in wait_for\n'
+             "    raise RuntimeError(f\"等待逾時：{what}\")\n"
+             "RuntimeError: 等待逾時：進入布局自選頁\n")
+
+    def test_原因取最後一行並去掉例外類別(self):
+        self.assertEqual(daily.failure_reason(self.TRACE), "等待逾時：進入布局自選頁")
+
+    def test_登出的原因也讀得到(self):
+        text = "ark.ArkLoggedOut: ARK 已登出（停在登入頁）——請先在 App 登入再重跑\n"
+        self.assertIn("已登出", daily.failure_reason(text))
+        self.assertFalse(daily.retryable(daily.failure_reason(text)))
+
+    def test_沒有輸出回空字串(self):
+        self.assertEqual(daily.failure_reason("\n\n"), "")
+
+    def run_retry(self, results, mode="decide", window=True):
+        notes, sleeps = [], []
+        with mock.patch.object(daily, "_run_packet", side_effect=results) as rp, \
+             mock.patch.object(daily, "in_window", return_value=window), \
+             mock.patch.object(daily.time, "sleep", lambda s: sleeps.append(s)), \
+             mock.patch.object(daily, "notify", lambda m, msg: notes.append(msg)):
+            out = daily.packet_with_retry(mode)
+        return out, rp.call_count, sleeps, notes
+
+    def test_失敗後重試成功(self):
+        out, calls, sleeps, notes = self.run_retry([(1, "等待逾時：進入布局自選頁"), (0, "")])
+        self.assertEqual(out, (0, ""))
+        self.assertEqual(calls, 2)
+        self.assertEqual(sleeps, [daily.PACKET_RETRY_MINUTES[0] * 60])
+        self.assertIn("等待逾時", notes[0])
+
+    def test_重試次數有上限(self):
+        fail = (1, "等待逾時")
+        out, calls, _, _ = self.run_retry([fail] * 10)
+        self.assertEqual(out, fail)
+        self.assertEqual(calls, 1 + len(daily.PACKET_RETRY_MINUTES))
+
+    def test_登出不重試(self):
+        out, calls, sleeps, _ = self.run_retry([(1, "ARK 已登出（停在登入頁）")])
+        self.assertEqual(calls, 1)
+        self.assertEqual(sleeps, [])
+
+    def test_休市不重試(self):
+        out, calls, _, _ = self.run_retry([(daily.PACKET_MARKET_CLOSED, "")])
+        self.assertEqual(calls, 1)
+
+    def test_時窗過了就不再重試(self):
+        out, calls, _, _ = self.run_retry([(1, "等待逾時")] * 3, window=False)
+        self.assertEqual(calls, 1)
+
+    def test_手動一場trade不重試(self):
+        out, calls, _, _ = self.run_retry([(1, "等待逾時")] * 3, mode="trade")
+        self.assertEqual(calls, 1)
