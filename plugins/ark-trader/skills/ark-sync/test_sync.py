@@ -444,7 +444,12 @@ class FakeAx:
              "posture": {"自選", "運算", "風控 運算"},
              "splash": set(),                      # 冷啟動過場：什麼地標都沒有
              "popup": {"下次再說", "立即前往"},     # 冷啟後的公告彈窗：沒有 tab bar
-             "login": {"會員登入", "FB帳號登入"}}   # session 過期被登出：沒有 tab bar
+             "login": {"會員登入", "FB帳號登入"},   # session 過期被登出：沒有 tab bar
+             # 伺服器錯誤彈窗疊在自選頁上（2026-11-03 實錄）：底下的 tab 仍讀得到
+             "error": {"錯誤", "popup close", " 系統異常 ", "確認",
+                       "自選", "運算", "調節 庫存", "布局 自選"},
+             # 一般彈窗也有 popup close，但不是錯誤彈窗
+             "other_popup": {"popup close", "確認", "自選", "運算"}}
 
     def __init__(self, page="posture", press_effective=True,
                  click_effective=True, restart_fixes=False,
@@ -481,7 +486,7 @@ class FakeAx:
             self.page = "watchlist"
         elif name == "運算":
             self.page = "posture"
-        elif name == "下次再說":
+        elif name in ("下次再說", "popup close"):
             self.page = "watchlist"
 
     def perform(self, el, action):
@@ -679,6 +684,21 @@ class TestPressVerified(unittest.TestCase):
                                timeout=0.05)
         self.assertEqual(w, "watchlist")
         self.assertIn(("EL:自選", "AXScrollToVisible"), fake.performed)
+
+
+class TestDismissErrorDialog(unittest.TestCase):
+    """「錯誤／系統異常」彈窗按右上 X 關掉；不按「確認」——確認太通用，可能是刪除確認"""
+
+    def test_錯誤彈窗按X關閉(self):
+        fake = FakeAx(page="error")
+        self.assertTrue(ark.dismiss_popups(fake, 1))
+        self.assertEqual(fake._last_pressed, "EL:popup close")
+        self.assertEqual(fake.page, "watchlist")
+
+    def test_不是錯誤彈窗就不按X(self):
+        fake = FakeAx(page="other_popup")
+        self.assertFalse(ark.dismiss_popups(fake, 1))
+        self.assertIsNone(fake._last_pressed)
 
 
 class TestEnsureResponsive(unittest.TestCase):

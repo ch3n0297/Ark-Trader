@@ -412,6 +412,13 @@ def dismiss_popups(ax, pid, labels=DISMISS_LABELS):
             ax.press(btn[0])
             time.sleep(1.0)
             return True
+    # 伺服器「錯誤／系統異常」彈窗（2026-11-03 擋住布局自選頁一整個早上）：按右上 X。
+    # 不按「確認」——那顆太通用，別的彈窗上可能是刪除確認。
+    close = ax.by_desc(w, "popup close") if ax.by_desc(w, "錯誤") else []
+    if close:
+        ax.press(close[0])
+        time.sleep(1.0)
+        return True
     return False
 
 

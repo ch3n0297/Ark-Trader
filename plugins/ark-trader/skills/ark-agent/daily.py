@@ -37,6 +37,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATE = os.path.expanduser("~/.ark-toolkit/agent")
@@ -60,6 +61,10 @@ MODES = ("decide", "settle", "trade", "review", "check")
 
 # packet.py 的離開碼 3＝休市（國定假日）：今天不交易，不是故障（值與 packet.MARKET_CLOSED_EXIT 相同）
 PACKET_MARKET_CLOSED = 3
+
+# 決策包失敗後隔幾分鐘重試（只在排程的 decide、時窗內）。2026-11-03 方舟伺服器「系統異常」
+# 讓 10:00 的布局自選頁載不出來、整天沒交易，13:24 再跑就好了——多半是暫時性的。
+PACKET_RETRY_MINUTES = (10, 10)
 
 # 決策層用哪支模型 CLI：claude（預設，`claude -p`）或 codex（`codex exec`，唯讀沙箱）。
 # 只管 decide／trade 的第 3 步；週複盤要改準則檔，固定走 claude（見 review）。
@@ -475,15 +480,54 @@ def decide(date, backend, execute=True):
     return _decide_steps(mode, date, backend, execute, None)
 
 
+def failure_reason(output):
+    """子腳本輸出的最後一行，去掉例外類別名（`RuntimeError: …` → `…`）；沒有輸出回空字串。"""
+    lines = [ln.strip() for ln in output.splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    return re.sub(r"^[\w.]+(Error|Exception|LoggedOut): ", "", lines[-1])[:120]
+
+
+def retryable(reason):
+    """登出要人去登入，重試只是空等。"""
+    return "已登出" not in reason
+
+
+def _run_packet(mode):
+    """跑 packet.py → (離開碼, 失敗原因)。原因從這次寫進 daily.log 的輸出取。"""
+    start = os.path.getsize(LOG) if os.path.exists(LOG) else 0
+    rc = run(mode, os.path.join(HERE, "packet.py"))
+    if rc in (0, PACKET_MARKET_CLOSED):
+        return rc, ""
+    with open(LOG, encoding="utf-8", errors="replace") as fh:
+        fh.seek(start)
+        return rc, failure_reason(fh.read())
+
+
+def packet_with_retry(mode):
+    """決策包失敗就隔 PACKET_RETRY_MINUTES 重試；只限排程的 decide（手動 trade 有人在看），
+    登出不重試，時窗過了就停（in_window 會自己通知）。"""
+    rc, reason = _run_packet(mode)
+    for wait in (PACKET_RETRY_MINUTES if mode == "decide" else ()):
+        if rc in (0, PACKET_MARKET_CLOSED) or not retryable(reason):
+            break
+        notify(mode, f"⚠️ 決策包產生失敗（{reason or '原因見 daily.log'}），{wait} 分後重試")
+        time.sleep(wait * 60)
+        if not in_window(mode):
+            break
+        rc, reason = _run_packet(mode)
+    return rc, reason
+
+
 def _decide_steps(mode, date, backend, execute, wait_minutes):
     """事實 → 風控 → 判斷 → 紀律驗證 → 送單。decide 與 trade 共用；
     `wait_minutes` 非空時送單後留在線上等成交（逾時刪單）。"""
-    rc = run(mode, os.path.join(HERE, "packet.py"))
+    rc, reason = packet_with_retry(mode)
     if rc == PACKET_MARKET_CLOSED:
         notify(mode, f"{date} 休市，今日不交易（基準無當日行情，不拿舊行情做決策）")
         return 0
     if rc != 0:
-        notify(mode, "🛑 決策包產生失敗")
+        notify(mode, f"🛑 決策包產生失敗：{reason or '原因見 daily.log'}")
         return 1
 
     verdict = classify_risk_exit(run(mode, os.path.join(HERE, "risk.py")))
