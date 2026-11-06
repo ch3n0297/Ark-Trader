@@ -290,6 +290,18 @@ def lamp_exit_scope_from_env(env=None):
     return sorted({c.strip() for c in raw.split(",") if c.strip()})
 
 
+def sat_stop_from_env(env=None):
+    """ARK_SAT_STOP=off：個股桶不設硬停損，賣出只看 ARK 的訊號（調節、燈號）。個人設定，
+    通用預設照常停損。"""
+    raw = ((env if env is not None else os.environ).get("ARK_SAT_STOP") or "").strip()
+    return {"satellite_hard_stop": False} if raw.lower() == "off" else {}
+
+
+def stop_candidates_or_none(config, compute):
+    """硬停損關掉時不列候選；`compute` 延後計算。"""
+    return compute() if config.get("satellite_hard_stop", True) else []
+
+
 def breaker_from_env(env=None):
     """ARK_BREAKER=off：關掉帳戶級熔斷（L1 停買／L2 停機），風控只靠 ARK 紀律與個股桶規則。
     個人設定，通用預設不關；回傳要覆寫進 config 的門檻（無限大＝永不觸發）。"""
@@ -475,7 +487,8 @@ def build_envelope(packet, assigned, equity_points, satellite_exits, calendar,
         },
         "satellite": {
             "stop_loss": stop_loss,
-            "candidates": stop_loss_candidates(resolved, positions, stop_loss),
+            "candidates": stop_candidates_or_none(
+                config, lambda: stop_loss_candidates(resolved, positions, stop_loss)),
             "gates": {k: g[k] for k in gates_mod.BOUNDS} if g else None,
             "name_cap_value": total * g["name_cap"] if g else None,
             "sector_cap_value": total * g["sector_cap"] if g else None,
@@ -582,7 +595,7 @@ def main():
                          effective_max_names=effective,
                          max_names_history=past_raws + [pk["discipline"]["max_names"]],
                          config={**DEFAULTS, "lamp_exit_scope": lamp_exit_scope_from_env(),
-                                 **breaker_from_env()},
+                                 **breaker_from_env(), **sat_stop_from_env()},
                          gates=gates_cfg)
     if gates_warning:
         env["warnings"] = [gates_warning]

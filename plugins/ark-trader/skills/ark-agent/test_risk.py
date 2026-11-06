@@ -738,3 +738,17 @@ class TestBreakerFromEnv(unittest.TestCase):
         cfg = {**risk.DEFAULTS, **risk.breaker_from_env({"ARK_BREAKER": "OFF"})}
         self.assertEqual(equity.breaker_level(-0.99, cfg["breaker_l1"], cfg["breaker_l2"]),
                          equity.NONE)
+
+
+class TestSatelliteStopFromEnv(unittest.TestCase):
+    """ARK_SAT_STOP=off：個股桶不設硬停損，賣出只看 ARK（使用者 2026-11-06）"""
+
+    def test_預設不覆寫(self):
+        self.assertEqual(risk.sat_stop_from_env({}), {})
+
+    def test_off時沒有停損候選(self):
+        cfg = risk.sat_stop_from_env({"ARK_SAT_STOP": "off"})
+        self.assertEqual(risk.stop_candidates_or_none(cfg, lambda: ["2324"]), [])
+
+    def test_預設照常算停損候選(self):
+        self.assertEqual(risk.stop_candidates_or_none({}, lambda: ["2324"]), ["2324"])
