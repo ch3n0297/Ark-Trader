@@ -504,9 +504,20 @@ def _run_packet(mode):
         return rc, failure_reason(fh.read())
 
 
+def restart_ark(mode):
+    """重試前重啟方舟運算。2026-11-09 運算頁「載入失敗，請稍候再試！」蓋住位階運算機入口，
+    等 10 分再試三次都一樣、按「再試一次」也沒用，重啟 App 才好。重啟失敗只記錄，照樣重試。"""
+    sys.path.insert(0, os.path.abspath(os.path.join(HERE, "..", "..", "lib")))
+    try:
+        import ax
+        log(mode, f"重啟方舟運算（pid {ax.restart_app()}）")
+    except Exception as e:      # noqa: BLE001 —— 重啟不了就照原樣重試，不擋流程
+        log(mode, f"⚠️ 重啟方舟運算失敗：{e}")
+
+
 def packet_with_retry(mode):
-    """決策包失敗就隔 PACKET_RETRY_MINUTES 重試；只限排程的 decide（手動 trade 有人在看），
-    登出不重試，時窗過了就停（in_window 會自己通知）。"""
+    """決策包失敗就隔 PACKET_RETRY_MINUTES 重啟 App 再重試；只限排程的 decide（手動 trade
+    有人在看），登出不重試，時窗過了就停（in_window 會自己通知）。"""
     rc, reason = _run_packet(mode)
     for wait in (PACKET_RETRY_MINUTES if mode == "decide" else ()):
         if rc in (0, PACKET_MARKET_CLOSED) or not retryable(reason):
@@ -515,6 +526,7 @@ def packet_with_retry(mode):
         time.sleep(wait * 60)
         if not in_window(mode):
             break
+        restart_ark(mode)
         rc, reason = _run_packet(mode)
     return rc, reason
 

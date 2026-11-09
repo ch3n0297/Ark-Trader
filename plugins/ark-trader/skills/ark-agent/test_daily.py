@@ -401,6 +401,7 @@ class TestHolidaySkip(unittest.TestCase):
              mock.patch.object(daily, "notify", lambda *a, **k: None), \
              mock.patch.object(daily.time, "sleep", lambda s: None), \
              mock.patch.object(daily, "in_window", return_value=True), \
+             mock.patch.object(daily, "restart_ark", lambda m: None), \
              mock.patch.object(daily, "ask_model") as model:
             rc = daily._decide_steps("decide", "2026-10-09", "simulation", True, None)
         return rc, calls, model
@@ -867,12 +868,25 @@ class TestPacketRetry(unittest.TestCase):
 
     def run_retry(self, results, mode="decide", window=True):
         notes, sleeps = [], []
+        self.restarts = []
         with mock.patch.object(daily, "_run_packet", side_effect=results) as rp, \
              mock.patch.object(daily, "in_window", return_value=window), \
              mock.patch.object(daily.time, "sleep", lambda s: sleeps.append(s)), \
+             mock.patch.object(daily, "restart_ark", lambda m: self.restarts.append(m)), \
              mock.patch.object(daily, "notify", lambda m, msg: notes.append(msg)):
             out = daily.packet_with_retry(mode)
         return out, rp.call_count, sleeps, notes
+
+    def test_每次重試前先重啟App(self):
+        """2026-11-09：運算頁「載入失敗」蓋住入口，等 10 分再試三次都一樣，重啟 App 才好"""
+        self.run_retry([(1, "等待逾時：進入位階運算機")] * 3)
+        self.assertEqual(self.restarts, ["decide"] * len(daily.PACKET_RETRY_MINUTES))
+
+    def test_不重試就不重啟(self):
+        self.run_retry([(1, "ARK 已登出（停在登入頁）")])
+        self.assertEqual(self.restarts, [])
+        self.run_retry([(1, "等待逾時")] * 3, window=False)
+        self.assertEqual(self.restarts, [])
 
     def test_失敗後重試成功(self):
         out, calls, sleeps, notes = self.run_retry([(1, "等待逾時：進入布局自選頁"), (0, "")])
