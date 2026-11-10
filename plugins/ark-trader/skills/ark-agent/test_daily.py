@@ -570,6 +570,14 @@ class TestDecisionCli(unittest.TestCase):
         self.assertNotIn("Bash", cmd)
         self.assertNotIn("--bare", cmd)          # 實測 --bare 下 WebSearch／Write 開不出來
 
+    def test_claude指令_有設effort才帶上(self):
+        cmd = daily.model_command("claude", self.PROMPT, "claude-fable-5-2",
+                                  daily.DECIDE_TOOLS, effort="xhigh")
+        i = cmd.index("--effort")
+        self.assertEqual(cmd[i + 1], "xhigh")
+        self.assertNotIn("--effort", daily.model_command("claude", self.PROMPT, "fable",
+                                                         daily.DECIDE_TOOLS, effort=""))
+
     def test_claude複盤工具組含Edit(self):
         cmd = daily.model_command("claude", self.PROMPT, "fable", daily.REVIEW_TOOLS)
         i = cmd.index("--tools")
