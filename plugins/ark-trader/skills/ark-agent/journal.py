@@ -557,7 +557,13 @@ def settle_day(api, day, today, path=JOURNAL, price_dir=None):
         stop_loss = ((env or {}).get("satellite", {}).get("stop_loss")
                      or risk.DEFAULTS["satellite_stop_loss"])
         append_exits(satellite_exits_from({**decision, "date": day}, fills, before, stop_loss))
-        persist_satellite_assignments(decision, fills)
+        # 成績只認第一份決策，軌道卻要照實際成交：amended 的個股桶買單也算
+        # （2026-11-06 第二份決策買 3044、8069，只看第一份就漏登成主軌）
+        day_orders = [o for e in entries if e.get("type") == "decision" and e.get("date") == day
+                      for o in e.get("orders", [])]
+        grown = [{"code": c, "action": "buy"} for c, p in after.items()
+                 if p["qty"] > before.get(c, {"qty": 0})["qty"]]
+        persist_satellite_assignments({"orders": day_orders}, grown)
     except Exception as exc:
         print(f"⚠️ 停損出場紀錄／衛星軌指派寫入失敗（成交紀錄已保存）：{exc}", file=sys.stderr)
 

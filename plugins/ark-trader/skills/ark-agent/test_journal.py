@@ -708,6 +708,35 @@ class TestSettleDay(unittest.TestCase):
         self.assertEqual(api.pl_range, (self.D, self.D))
         self.assertEqual([(f["code"], f["qty"]) for f in out["fills"]], [("2308", 30)])
 
+    def test_改單決策的個股桶買單成交也登記軌道(self):
+        """2026-11-06 實例：第二份（amended）決策買 3044、8069，結算只看第一份，
+        兩檔沒進 tracks.json，被當成主軌。成績仍只認第一份，但軌道要照實際成交登記。"""
+        first = {"type": "decision", "date": self.D, "lock": "L1",
+                 "orders": [{"action": "buy", "code": "00876", "track": "core"}]}
+        amended = {"type": "decision", "date": self.D, "lock": "L2", "amended": True,
+                   "orders": [{"action": "buy", "code": "3044", "track": "satellite"},
+                              {"action": "buy", "code": "8069", "track": "satellite"}]}
+        execution = {"type": "execution", "date": self.D, "decision_lock": "L2",
+                     "legs": [{"code": "3044", "action": "buy", "shares": 24, "ok": True},
+                              {"code": "8069", "action": "buy", "shares": 70, "ok": True}]}
+        # 8069 送了但沒成交 → 不登記
+        api = FakeBroker(pl_rows=[], positions=[("2330", 50, 2062.38), ("3044", 24, 300.0)])
+        fake_sj = types.SimpleNamespace(Unit=types.SimpleNamespace(Share="Share"))
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "journal.jsonl")
+            tracks_path = os.path.join(d, "tracks.json")
+            for e in (first, amended, execution):
+                journal.append_entry(e, path)
+            with mock.patch.dict(sys.modules, {"shioaji": fake_sj}), \
+                 mock.patch.object(journal.market, "fetch_daily", return_value=[{"date": self.D}]), \
+                 mock.patch("packet.load_packet", return_value=PACKET), \
+                 mock.patch.object(journal, "append_exits"), \
+                 mock.patch.object(journal.tracks, "TRACKS_PATH", tracks_path):
+                out = journal.settle_day(api, self.D, self.D, path=path)
+            self.assertEqual(tracks.load(tracks_path), {"3044": tracks.SATELLITE})
+        # 成績口徑不變：fill 只對第一份決策的單
+        self.assertEqual([u["code"] for u in out["unfilled"]], ["00876"])
+
     def test_結算前一日是當日結算的特例(self):
         api = FakeBroker([], [])
         with mock.patch.object(journal, "settle_day", return_value="entry") as sd:
