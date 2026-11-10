@@ -98,6 +98,9 @@ DECISION_CLI, DECISION_MODEL, REVIEW_MODEL = model_settings(os.environ)
 # 只用在 claude：額度判斷認的是 claude CLI 的訊息（見 is_quota_exhausted）。
 FALLBACK_MODEL = os.environ.get("ARK_DECISION_FALLBACK", "opus")
 
+# claude 的推理強度（--effort：low／medium／high／xhigh／max）。沒設就不帶，用模型預設。
+CLAUDE_EFFORT = os.environ.get("ARK_DECISION_EFFORT", "").strip()
+
 # claude -p 改走 API Key 計費：值是 macOS Keychain 的服務名（不是 Key 本身），
 # 呼叫前才讀、只放進 claude 子程序的環境。未設＝沿用 CLI 的登入（訂閱）。
 API_KEY_KEYCHAIN = os.environ.get("ARK_ANTHROPIC_KEYCHAIN", "").strip()
@@ -272,7 +275,7 @@ CODEX_DECISION_SUFFIX = """
 """
 
 
-def model_command(cli, prompt, model, tools):
+def model_command(cli, prompt, model, tools, effort=""):
     """組模型 CLI 的指令列。兩種 CLI 各一個分支，都只讓模型「讀資料、產出決策」：
 
     - claude：`claude -p`，只給 `tools`（不含 Bash），由模型用 Write 寫決策檔。
@@ -291,6 +294,7 @@ def model_command(cli, prompt, model, tools):
         # Bash 等工具根本不存在。不用 --bare：實測它開不出 WebSearch／Write。
         return ["claude", "-p", prompt,
                 "--model", model,
+                *(["--effort", effort] if effort else []),
                 "--setting-sources", "project",
                 "--strict-mcp-config",
                 "--disable-slash-commands",
@@ -445,7 +449,8 @@ def ask_model(mode, prompt, model, tools=DECIDE_TOOLS, cwd=STATE, cli=CLAUDE):
     stdin 一律接 /dev/null：`codex exec` 見到非 TTY 的 stdin 會讀到 EOF 才開始
     （把內容附加到提示後），繼承到一條不會關的 pipe／socket 就永遠卡住。
     """
-    cmd = model_command(cli, prompt, model, tools)
+    cmd = model_command(cli, prompt, model, tools,
+                        effort=CLAUDE_EFFORT if cli == CLAUDE else "")
     try:
         env = model_env(cli, API_KEY_KEYCHAIN, os.environ, read_key=read_keychain)
     except RuntimeError as exc:
