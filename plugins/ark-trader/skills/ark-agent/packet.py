@@ -350,10 +350,17 @@ def load_packet(date, directory=PACKET_DIR):
 # ---------------------------------------------------------------- 編排（AX + Shioaji）
 
 def read_ark(ax, pid):
+    # 先跑運算頁再讀庫存：庫存頁的建議調節欄跟著上一次運算的結果走，先讀庫存
+    # 會拿到前一次（可能是買進日）的版面——2026-11-24 調節日 24 檔全空。
+    posture = ark.read_posture(ax, pid)
     holdings = ark.read_holdings(ax, pid)
     declared = ark.read_declared_count(ax, pid)
     ark.check_parsed(holdings, declared)
-    posture = ark.read_posture(ax, pid)
+    if (posture is not None and posture.adjust_amount > 0
+            and all(h.suggest_qty is None for h in holdings.values())):
+        raise ark.ParseFailed(
+            f"運算頁參考調節 {posture.adjust_amount:,.0f}，但庫存頁沒有任何一檔讀到建議調節。"
+            "這是讀取失敗，不是 App 沒給建議。")
     return holdings, declared, posture
 
 

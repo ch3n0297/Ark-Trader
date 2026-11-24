@@ -439,3 +439,33 @@ class TestSyncAndReread(unittest.TestCase):
             packet.sync_and_reread(fake_ax, sync=lambda: order.append("sync"),
                                    read=lambda ax, pid: None)
         self.assertEqual(order, ["sync", "ready"])
+
+
+class TestReadArk(unittest.TestCase):
+    """2026-11-24：調節日（參考調節 2,734）庫存頁 24 檔的建議調節欄全空，
+    稍後重讀 App 其實逐檔都有。決策層沒有逐檔錨，自己湊出 00960×126（App 建議 58）。"""
+
+    def _read(self, holdings, adjust):
+        order = []
+        posture = Posture(85.4, 121230.0, 17524.0, 118495.0, 20258.0, adjust)
+        mock = unittest.mock.patch.multiple(
+            packet.ark,
+            read_posture=lambda ax, pid: order.append("posture") or posture,
+            read_holdings=lambda ax, pid: order.append("holdings") or holdings,
+            read_declared_count=lambda ax, pid: len(holdings))
+        with mock:
+            return order, packet.read_ark(None, 1)
+
+    def test_先跑運算頁再讀庫存(self):
+        order, _ = self._read({"0050": H("0050", 17, 96.76, 1756.0, sug_qty=13)}, 2734.0)
+        self.assertEqual(order, ["posture", "holdings"])
+
+    def test_調節日建議調節欄全空視為讀取失敗(self):
+        with self.assertRaises(packet.ark.ParseFailed):
+            self._read({"0050": H("0050", 17, 96.76, 1756.0)}, 2734.0)
+
+    def test_買進日建議調節欄全空是常態(self):
+        _, (holdings, _declared, posture) = self._read(
+            {"0050": H("0050", 17, 96.76, 1756.0)}, 0.0)
+        self.assertEqual(list(holdings), ["0050"])
+        self.assertEqual(posture.adjust_amount, 0.0)
