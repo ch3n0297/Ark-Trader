@@ -897,7 +897,8 @@ def review(date):
         current = (f"{prompt}\n\n## 上一版檢討記錄被退回（第 {attempt + 1} 次）\n\n"
                    f"`{doc}` 已存在，用 Edit 補上下列缺漏，其餘不必重寫：\n\n"
                    + "\n".join(f"- {m}" for m in missing))
-    commit_files(mode, [rules, doc] + ([gates_path] if os.path.exists(gates_path) else []),
+    history = os.path.join(os.path.dirname(rules), "decision-rules-history.md")
+    commit_files(mode, [rules, doc] + [p for p in (gates_path, history) if os.path.exists(p)],
                 f"決策複盤 {date}")
     # 只有走到這裡（模型零離開、準則完整、檢討檔存在）才算完成。commit 失敗不影響：
     # 準則已在磁碟上生效，commit 只是追溯用（見 commit_files）。
