@@ -469,3 +469,50 @@ class TestReadArk(unittest.TestCase):
             {"0050": H("0050", 17, 96.76, 1756.0)}, 0.0)
         self.assertEqual(list(holdings), ["0050"])
         self.assertEqual(posture.adjust_amount, 0.0)
+
+
+def R(code, roi, tiers=(), sug=1):
+    return Holding(code=code, qty=10, price=100.0, cost=1000.0, value=1000.0 * (1 + roi / 100),
+                   pnl=10.0 * roi, roi=roi, today_pnl=0.0, tiers=tiers,
+                   suggest_amount=100.0, suggest_qty=sug)
+
+
+class TestAdjustSettings(unittest.TestCase):
+    """使用者 2026-11-25：調節要賺的先賣（ARK_ADJUST_ORDER=profit）；調節日不買（ARK_ADJUST_DAY_BUY=off）。
+    兩者都寫進 discipline，journal 照決策包驗，不另讀環境變數。"""
+
+    # 2026-11-24 的可調節名單（ROI％）；App 順位是庫存列順序
+    HOLDINGS = {"00960": R("00960", 1.49), "1513": R("1513", 3.32), "2027": R("2027", 7.47),
+                "2330": R("2330", 0.72), "3044": R("3044", 17.62), "8464": R("8464", 0.8),
+                "0050": R("0050", -12.75)}
+
+    def disc(self, env):
+        with unittest.mock.patch.dict(os.environ, env):
+            for k in ("ARK_ADJUST_ORDER", "ARK_ADJUST_DAY_BUY"):
+                if k not in env:
+                    os.environ.pop(k, None)
+            return packet.build_discipline(POSTURE, self.HOLDINGS, LAYOUT)
+
+    def test_預設照App順位_調節日可買(self):
+        d = self.disc({})
+        self.assertEqual(d["sell_order"], "app")
+        self.assertEqual(d["sell_priority"], ["00960", "1513", "2027", "2330", "3044", "8464"])
+        self.assertTrue(d["adjust_day_buy"])
+
+    def test_profit依報酬率由高到低(self):
+        d = self.disc({"ARK_ADJUST_ORDER": "profit"})
+        self.assertEqual(d["sell_order"], "profit")
+        self.assertEqual(d["sell_priority"], ["3044", "2027", "1513", "00960", "8464", "2330"])
+
+    def test_profit仍是升溫優先(self):
+        h = {**self.HOLDINGS, "00960": R("00960", 1.49, tiers=("升溫",))}
+        with unittest.mock.patch.dict(os.environ, {"ARK_ADJUST_ORDER": "profit"}):
+            d = packet.build_discipline(POSTURE, h, LAYOUT)
+        self.assertEqual(d["sell_priority"][:2], ["00960", "3044"])
+
+    def test_調節日不買開關(self):
+        self.assertFalse(self.disc({"ARK_ADJUST_DAY_BUY": "off"})["adjust_day_buy"])
+
+    def test_不認得的順位值報錯(self):
+        with self.assertRaises(ValueError):
+            self.disc({"ARK_ADJUST_ORDER": "roi"})

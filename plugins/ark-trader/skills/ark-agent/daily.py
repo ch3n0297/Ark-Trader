@@ -59,6 +59,11 @@ TRADE_WINDOW = ("09:00", "13:00")
 
 MODES = ("decide", "settle", "trade", "review", "check")
 
+# 決策違反硬閘門時退回模型重想的次數上限（不含第一次）。一次決策約 7～10 分，
+# 兩次重想仍在 decide 的 60 分時窗內；每次重想前再確認時窗。
+DECISION_RETRIES = 2
+CHECK_VIOLATION = 2     # journal.py check 的離開碼：有違規
+
 # packet.py 的離開碼 3＝休市（國定假日）：今天不交易，不是故障（值與 packet.MARKET_CLOSED_EXIT 相同）
 PACKET_MARKET_CLOSED = 3
 
@@ -536,6 +541,56 @@ def packet_with_retry(mode):
     return rc, reason
 
 
+def produce_decision(mode, prompt, decision, cli):
+    """叫決策模型寫出決策檔，回傳失敗訊息（成功為 None）。"""
+    rc, out = ask_model(mode, prompt, DECISION_MODEL, cli=cli)
+    successor = fallback_model(rc, out, DECISION_MODEL, FALLBACK_MODEL) if cli == CLAUDE else None
+    if successor:
+        notify(mode, f"⚠️ {DECISION_MODEL} 額度耗盡，改用 {successor} 重試")
+        rc, out = ask_model(mode, prompt, successor, cli=cli)
+    if rc != 0:
+        return f"🛑 決策產生失敗（{cli} 非零離開）"
+    if cli == CODEX:
+        # 解析失敗就在這裡停：當天若有舊的決策檔，不能讓它冒充這次的輸出
+        try:
+            parsed = parse_decision_output(out)
+        except ValueError as exc:
+            return f"🛑 {exc}（未送出任何委託）"
+        with open(decision, "w", encoding="utf-8") as fh:
+            json.dump(parsed, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+    if not os.path.exists(decision):
+        return f"🛑 決策檔未產生：{decision}"
+    return None
+
+
+def check_decision(mode, decision):
+    """鎖定前只驗不鎖（journal.py check），回傳 (離開碼, 違規清單)。
+    離開碼 CHECK_VIOLATION＝有違規可退回重想；其他非零是檢查程式本身故障。"""
+    args = [sys.executable, os.path.join(HERE, "journal.py"), "check", decision]
+    log(mode, "$ " + " ".join(args[1:]))
+    proc = subprocess.run(args, capture_output=True, text=True, check=False)
+    with open(LOG, "a", encoding="utf-8") as fh:
+        fh.write(proc.stdout + proc.stderr)
+    return proc.returncode, [line[4:] for line in proc.stdout.splitlines()
+                             if line.startswith("  - ")]
+
+
+def retry_prompt(prompt, violations, rejected, attempt):
+    """原提示＋被退回的理由。附上一版的路徑，模型改錯處就好，不必整份重推。"""
+    items = "\n".join(f"- {v}" for v in violations)
+    return (f"{prompt}\n\n## 上一版決策被硬閘門退回（第 {attempt} 次）\n\n"
+            f"上一版存在 `{rejected}`，可以讀它。下列違規**全部**修正後，重新寫入原本的決策檔路徑；"
+            f"其餘照上面的規則，`reason` 要寫出這次改了什麼：\n\n{items}\n\n"
+            "修正後若當日真的沒有任何合規的單，寫 `no_trade: true`，並在 `rationale` 說明是哪一道閘門、"
+            "為什麼沒有合規的做法。")
+
+
+def on_time(mode):
+    """還來得及再叫一次模型嗎：排程看排定時窗，手動一場看交易窗。"""
+    return in_window(mode) if mode in WINDOWS else in_trade_window()
+
+
 def _decide_steps(mode, date, backend, execute, wait_minutes):
     """事實 → 風控 → 判斷 → 紀律驗證 → 送單。decide 與 trade 共用；
     `wait_minutes` 非空時送單後留在線上等成交（逾時刪單）。"""
@@ -570,27 +625,27 @@ def _decide_steps(mode, date, backend, execute, wait_minutes):
     if cli == CODEX:
         prompt += CODEX_DECISION_SUFFIX.format(decision=decision)
 
-    rc, out = ask_model(mode, prompt, DECISION_MODEL, cli=cli)
-    successor = fallback_model(rc, out, DECISION_MODEL, FALLBACK_MODEL) if cli == CLAUDE else None
-    if successor:
-        notify(mode, f"⚠️ {DECISION_MODEL} 額度耗盡，改用 {successor} 重試")
-        rc, out = ask_model(mode, prompt, successor, cli=cli)
-    if rc != 0:
-        notify(mode, f"🛑 決策產生失敗（{cli} 非零離開）")
-        return 1
-    if cli == CODEX:
-        # 解析失敗就在這裡停：當天若有舊的決策檔，不能讓它冒充這次的輸出
-        try:
-            parsed = parse_decision_output(out)
-        except ValueError as exc:
-            notify(mode, f"🛑 {exc}（未送出任何委託）")
+    current = prompt
+    for attempt in range(DECISION_RETRIES + 1):
+        failure = produce_decision(mode, current, decision, cli)
+        if failure:
+            notify(mode, failure)
             return 1
-        with open(decision, "w", encoding="utf-8") as fh:
-            json.dump(parsed, fh, ensure_ascii=False, indent=2)
-            fh.write("\n")
-    if not os.path.exists(decision):
-        notify(mode, f"🛑 決策檔未產生：{decision}")
-        return 1
+        rc, violations = check_decision(mode, decision)
+        if rc == 0:
+            break
+        if rc != CHECK_VIOLATION:
+            notify(mode, f"🛑 硬閘門檢查本身失敗（離開碼 {rc}，見 daily.log），未送出任何委託")
+            return 1
+        rejected = os.path.join(os.path.dirname(decision), f"{date}.rejected-{attempt + 1}.json")
+        os.replace(decision, rejected)      # 違規版不留在決策路徑，免得被當成當日決策
+        if attempt == DECISION_RETRIES or not on_time(mode):
+            notify(mode, f"🛑 決策違反硬閘門，{attempt + 1} 版都不合規，已拒絕寫入"
+                         f"（未送出任何委託）：{'；'.join(violations)}")
+            return 1
+        notify(mode, f"⚠️ 決策違反硬閘門 {len(violations)} 項，退回模型重想"
+                     f"（第 {attempt + 1}／{DECISION_RETRIES} 次）")
+        current = retry_prompt(prompt, violations, rejected, attempt + 1)
 
     if run(mode, os.path.join(HERE, "journal.py"), "record", decision) != 0:
         notify(mode, "🛑 決策違反 ARK 紀律，已拒絕寫入（未送出任何委託）")

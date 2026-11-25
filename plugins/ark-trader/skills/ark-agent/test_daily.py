@@ -732,6 +732,7 @@ class TestCodexDecideStep(unittest.TestCase):
              mock.patch.object(daily, "DECISION_MODEL", None), \
              mock.patch.object(daily, "run", lambda mode, *a: calls.append(a) or 0), \
              mock.patch.object(daily, "ask_model", fake_model), \
+             mock.patch.object(daily, "check_decision", lambda mode, path: (0, [])), \
              mock.patch.object(daily, "notify", lambda *a, **k: None):
             result = daily._decide_steps("decide", self.DATE, "simulation", False, None)
         return result, calls, prompts
@@ -925,3 +926,72 @@ class TestPacketRetry(unittest.TestCase):
     def test_手動一場trade不重試(self):
         out, calls, _, _ = self.run_retry([(1, "等待逾時")] * 3, mode="trade")
         self.assertEqual(calls, 1)
+
+
+class TestDecisionRetry(unittest.TestCase):
+    """使用者 2026-11-25：決策違反硬閘門要退回模型重想，不是一次失敗就整天不交易。
+    鎖定前先只驗不鎖（journal.py check），違規清單附進提示再叫一次模型。"""
+
+    DATE = "2026-11-25"
+
+    def setUp(self):
+        self.state = tempfile.mkdtemp()
+        for sub in ("packets", "envelopes"):
+            os.makedirs(os.path.join(self.state, sub))
+            with open(os.path.join(self.state, sub, f"{self.DATE}.json"), "w") as fh:
+                fh.write("{}")
+
+    def path(self, name=None):
+        return os.path.join(self.state, "decisions", name or f"{self.DATE}.json")
+
+    def decide(self, checks, window=True):
+        """checks：每次檢查的 (離開碼, 違規清單)，依序回傳。"""
+        prompts, runs, results = [], [], list(checks)
+
+        def fake_model(mode, prompt, model, tools=None, cwd=None, cli=None):
+            prompts.append(prompt)
+            with open(self.path(), "w", encoding="utf-8") as fh:
+                json.dump({"date": self.DATE, "orders": [], "n": len(prompts)}, fh)
+            return 0, "ok"
+        with mock.patch.object(daily, "STATE", self.state), \
+             mock.patch.object(daily, "DECISION_CLI", "claude"), \
+             mock.patch.object(daily, "packet_with_retry", lambda mode: (0, "")), \
+             mock.patch.object(daily, "classify_risk_exit", lambda rc: daily.PROCEED), \
+             mock.patch.object(daily, "run", lambda mode, *a: runs.append(a) or 0), \
+             mock.patch.object(daily, "ask_model", fake_model), \
+             mock.patch.object(daily, "check_decision", lambda mode, p: results.pop(0)), \
+             mock.patch.object(daily, "in_window", lambda mode: window), \
+             mock.patch.object(daily, "notify", lambda *a, **k: None):
+            result = daily._decide_steps("decide", self.DATE, "simulation", False, None)
+        records = [a for a in runs if str(a[0]).endswith("journal.py")]
+        return result, prompts, records
+
+    def test_違規退回後改好就鎖定(self):
+        result, prompts, records = self.decide([(2, ["調節順位：跳過了能成單的 3044"]), (0, [])])
+        self.assertEqual(result, 0)
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("跳過了能成單的 3044", prompts[1])
+        self.assertIn(self.path(f"{self.DATE}.rejected-1.json"), prompts[1])
+        with open(self.path(f"{self.DATE}.rejected-1.json"), encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["n"], 1)              # 被退回的第一版留檔
+        self.assertEqual(len(records), 1)                      # 只鎖定改好的那一版
+
+    def test_退回次數用完就停_不鎖不送(self):
+        bad = (2, ["參考調節 1,232 未被賣單覆蓋"])
+        result, prompts, records = self.decide([bad] * (1 + daily.DECISION_RETRIES))
+        self.assertEqual(result, 1)
+        self.assertEqual(len(prompts), 1 + daily.DECISION_RETRIES)
+        self.assertEqual(records, [])
+        self.assertFalse(os.path.exists(self.path()))           # 不留違規版冒充當日決策
+
+    def test_時窗過了不再重想(self):
+        result, prompts, records = self.decide([(2, ["x"])], window=False)
+        self.assertEqual(result, 1)
+        self.assertEqual(len(prompts), 1)
+        self.assertEqual(records, [])
+
+    def test_檢查程式本身故障不重想(self):
+        result, prompts, records = self.decide([(1, [])])
+        self.assertEqual(result, 1)
+        self.assertEqual(len(prompts), 1)
+        self.assertEqual(records, [])
