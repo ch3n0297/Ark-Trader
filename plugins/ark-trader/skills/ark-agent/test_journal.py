@@ -93,7 +93,8 @@ class TestValidateOrders(unittest.TestCase):
     def test_既有超限不歸咎於本日決策(self):
         """小資組合可能一開始就超過檔數公式；只擋「讓檔數變得更糟」的單"""
         pk = {**PACKET, "discipline": {**PACKET["discipline"], "max_names": 1}}
-        self.assertEqual(journal.validate_orders([], pk), [])           # 空單合法
+        self.assertEqual(journal.validate_orders(
+            [], {**pk, "discipline": {**pk["discipline"], "adjust_required_before_buy": False}}), [])
         self.assertEqual(journal.validate_orders([sell(qty=30), buy()], pk), [])  # 換股不更糟
         v = journal.validate_orders(
             [sell(qty=30), buy(), buy("0056", low=30.0, high=35.0)],
@@ -112,7 +113,9 @@ class TestValidateOrders(unittest.TestCase):
         self.assertTrue(any("news_scope" in x for x in v))
 
     def test_no_trade空單合法(self):
-        self.assertEqual(journal.validate_orders([], PACKET), [])
+        """調節日有獲利部位可賣時空單不合法，見 TestAdjustDayGates"""
+        pk = {**PACKET, "discipline": {**PACKET["discipline"], "adjust_required_before_buy": False}}
+        self.assertEqual(journal.validate_orders([], pk), [])
 
 
 ENVELOPE = {
@@ -418,19 +421,19 @@ class TestRecordDecision(unittest.TestCase):
 
     def test_同日第二筆決策標記為修訂(self):
         first, _ = journal.record_decision(decision([sell()]), PACKET, [])
-        second, _ = journal.record_decision(decision([]), PACKET, [first])
+        second, _ = journal.record_decision(decision([sell(qty=29)]), PACKET, [first])
         self.assertNotIn("amended", first)
         self.assertTrue(second["amended"])
 
     def test_evaluate只認第一筆(self):
         first, _ = journal.record_decision(decision([sell()]), PACKET, [])
-        second, _ = journal.record_decision(decision([]), PACKET, [first])
+        second, _ = journal.record_decision(decision([sell(qty=29)]), PACKET, [first])
         picked = journal.first_decision([first, second], "2026-08-10")
         self.assertIs(picked, first)
 
     def test_latest_decision取同日最後一筆(self):
         first, _ = journal.record_decision(decision([sell()]), PACKET, [])
-        second, _ = journal.record_decision(decision([]), PACKET, [first])
+        second, _ = journal.record_decision(decision([sell(qty=29)]), PACKET, [first])
         self.assertIs(journal.latest_decision([first, second], "2026-08-10"), second)
         self.assertIsNone(journal.latest_decision([first, second], "2026-08-11"))
 
@@ -778,3 +781,132 @@ class TestRequiredLampExits(unittest.TestCase):
         entry, v = journal.record_decision(decision([]), LOSS_PACKET, [], envelope=LAMP_ENVELOPE)
         self.assertIsNone(entry)
         self.assertTrue(any("2330" in x for x in v))
+
+
+class TestAdjustDayGates(unittest.TestCase):
+    """2026-11-25 升閘門：調節日的義務原本只寫在提示詞，模型漏做也不會被擋。"""
+
+    def test_調節日沒有賣單被拒(self):
+        v = journal.validate_orders([], PACKET, ENVELOPE)
+        self.assertTrue(any("參考調節" in x for x in v))
+
+    def test_調節日賣單不足也被拒_即使沒有買單(self):
+        v = journal.validate_orders([sell(qty=10)], PACKET, ENVELOPE)   # 16,500 < 45,882
+        self.assertTrue(any("參考調節" in x for x in v))
+
+    def test_獲利部位不足以覆蓋時不強迫(self):
+        """ARK：位階高的一路看下去全在虧損則等待——獲利部位湊不滿就不硬賣"""
+        pk = {**PACKET, "discipline": {**PACKET["discipline"], "sellable": ["2308"],
+                                       "adjust_amount": 60000.0}}       # 只有 49,500 可賣
+        self.assertEqual(journal.validate_orders([], pk, ENVELOPE), [])
+
+    def test_不可賣出時不強迫(self):
+        self.assertEqual(journal.validate_orders([], PACKET, {**ENVELOPE, "can_sell": False}), [])
+
+    def test_調節日不買開關(self):
+        pk = {**PACKET, "discipline": {**PACKET["discipline"], "adjust_day_buy": False}}
+        v = journal.validate_orders([sell(), buy()], pk, ENVELOPE)
+        self.assertTrue(any("調節日不買" in x for x in v))
+        self.assertEqual(journal.validate_orders([sell(), buy()], PACKET, ENVELOPE), [])
+
+
+FRAG_PACKET = {**PACKET,
+               "account": {"positions": {"00897": {"qty": 353, "avg_price": 13.70}}},
+               "market": {"quotes": {"00897": {"close": 13.82}}},
+               "discipline": {**PACKET["discipline"], "adjust_required_before_buy": False,
+                              "sellable": ["00897"]},
+               "news_scope": {"codes": ["00897"]}}
+
+
+class TestFragmentGate(unittest.TestCase):
+    """R-016 升閘門：賣後殘股要嘛歸零，要嘛留在 min_trade_value × 1.05 之上"""
+
+    def frag(self, qty):
+        return journal.validate_orders([sell("00897", qty, 13.82, 13.88)], FRAG_PACKET, ENVELOPE)
+
+    def test_殘股成碎片被拒(self):
+        self.assertTrue(any("碎片" in x for x in self.frag(300)))   # 殘 53 股約 732
+
+    def test_整筆賣出合規(self):
+        self.assertEqual(self.frag(353), [])
+
+    def test_殘股在邊際之上合規(self):
+        self.assertEqual(self.frag(90), [])                        # 殘 263 股約 3,635
+
+
+def holding(roi, tiers=(), sug=1):
+    return {"roi": roi, "tiers": list(tiers), "suggest_qty": sug}
+
+
+# 2026-11-25 實例：參考調節 1,232；報酬率順位 3044（+9.4%）→ 00960 → 00897，決策只賣了 00897
+ORDER_PACKET = {
+    "date": "2026-11-25", "hash": "sha256:abc",
+    "account": {"positions": {"00897": {"qty": 353}, "3044": {"qty": 8},
+                              "00960": {"qty": 73}}},
+    "market": {"quotes": {"00897": {"close": 13.82}, "3044": {"close": 453.0},
+                          "00960": {"close": 21.0}}},
+    "ark": {"holdings": {"00897": holding(0.88), "3044": holding(9.4),
+                         "00960": holding(1.4)}},
+    "discipline": {"max_names": 30, "names_cap": "advisory", "adjust_required_before_buy": True,
+                   "adjust_amount": 1232.0, "sellable": ["00897", "00960", "3044"],
+                   "sell_order": "profit", "sell_priority": ["3044", "00960", "00897"],
+                   "buy_candidates": []},
+    "news_scope": {"codes": ["00897", "3044", "00960"]},
+}
+
+
+class TestSellOrderGate(unittest.TestCase):
+    """使用者 2026-11-25：調節要賺的先賣。sell_order=profit 時不可跳過能成單的前順位。"""
+
+    def check(self, orders, packet=ORDER_PACKET):
+        return journal.validate_orders(orders, packet, ENVELOPE)
+
+    def test_重放1125_跳過3044只賣00897被拒(self):
+        v = self.check([sell("00897", 90, 13.82, 13.88)])
+        self.assertTrue(any("3044" in x and "順位" in x for x in v))
+
+    def test_照順位賣3044合規(self):
+        self.assertEqual(self.check([sell("3044", 3, 453.0, 455.0)]), [])
+
+    def test_前順位成不了單可跳過(self):
+        """3044 只剩 2 股（906 < 最小金額，整筆也不夠）→ 跳過它不算違規"""
+        pk = {**ORDER_PACKET, "account": {"positions": {**ORDER_PACKET["account"]["positions"],
+                                                        "3044": {"qty": 2}}}}
+        self.assertEqual(self.check([sell("00960", 73, 21.0, 21.1)], pk), [])
+
+    def test_App順位模式不擋(self):
+        pk = {**ORDER_PACKET, "discipline": {**ORDER_PACKET["discipline"], "sell_order": "app"}}
+        self.assertEqual(self.check([sell("00897", 90, 13.82, 13.88)], pk), [])
+
+
+class TestCheckDecision(unittest.TestCase):
+    """只驗不鎖：給 daily.py 在鎖定前把違規退回模型"""
+
+    def test_合規回傳空清單(self):
+        self.assertEqual(journal.check_decision(decision([sell(low=1645.0, high=1655.0)]), PACKET, ENVELOPE), [])
+
+    def test_送出前檢查也一起跑(self):
+        v = journal.check_decision(decision([sell(low=1500.0, high=1510.0)]), PACKET, ENVELOPE)
+        self.assertTrue(any("偏離" in x for x in v))           # 1500 對 1650 偏離 9%
+
+    def test_決策包不符被拒(self):
+        v = journal.check_decision(decision([sell()], packet_hash="sha256:zzz"), PACKET, ENVELOPE)
+        self.assertTrue(any("packet_hash" in x for x in v))
+
+
+class TestSellOrderGateReplay1124(unittest.TestCase):
+    """2026-11-24 實例：參考調節 2,734，決策只賣 00960×126（+1.49%），報酬率最高的 3044（+17.62%）沒動"""
+
+    PK = {**ORDER_PACKET,
+          "account": {"positions": {"00960": {"qty": 199}, "3044": {"qty": 8},
+                                    "2027": {"qty": 90}}},
+          "market": {"quotes": {"00960": {"close": 21.73}, "3044": {"close": 486.5},
+                                "2027": {"close": 47.85}}},
+          "discipline": {**ORDER_PACKET["discipline"], "adjust_amount": 2734.0,
+                         "sellable": ["00960", "2027", "3044"],
+                         "sell_priority": ["3044", "2027", "00960"]},
+          "news_scope": {"codes": ["00960", "3044", "2027"]}}
+
+    def test_跳過3044與2027被拒(self):
+        v = journal.validate_orders([sell("00960", 126, 21.73, 21.83)], self.PK, ENVELOPE)
+        self.assertTrue(any("3044" in x for x in v))

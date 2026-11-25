@@ -105,6 +105,20 @@ def compute_max_names(stock_value, cash, floor=1):
     return min(9, max(floor, 1, int((stock_value + cash) // 100_000)))
 
 
+def adjust_order():
+    """調節順位，`ARK_ADJUST_ORDER` 設定：`app`（預設，升溫優先、其餘照 App 庫存列）或
+    `profit`（升溫優先、其餘照報酬率由高到低）。profit 時 journal 不准跳過能成單的前順位。"""
+    order = os.environ.get("ARK_ADJUST_ORDER", "app")
+    if order not in ("app", "profit"):
+        raise ValueError(f"ARK_ADJUST_ORDER 只能是 app 或 profit，得到 {order!r}")
+    return order
+
+
+def adjust_day_buy():
+    """調節日可不可以買進，`ARK_ADJUST_DAY_BUY=off` 關掉（預設照 ARK：賣單覆蓋參考調節後可買）。"""
+    return (os.environ.get("ARK_ADJUST_DAY_BUY") or "").strip().lower() != "off"
+
+
 def build_discipline(posture, holdings, layout):
     """把 ARK 紀律算成機器可查的邊界，Agent 不必自己重推。
 
@@ -116,12 +130,16 @@ def build_discipline(posture, holdings, layout):
     cash = posture.cash if posture else 0.0
     adjust = posture.adjust_amount if posture else 0.0
 
+    order = adjust_order()
     sellable = sorted(h.code for h in holdings.values() if h.pnl > 0)
     hot = sorted((h for h in holdings.values() if "升溫" in h.tiers and h.pnl > 0),
-                 key=lambda h: -h.pnl)
+                 key=lambda h: -(h.roi if order == "profit" else h.pnl))
     priority = [h.code for h in hot]
-    priority += [h.code for h in holdings.values()
-                 if h.suggest_qty is not None and h.pnl > 0 and h.code not in priority]
+    rest = [h for h in holdings.values()
+            if h.suggest_qty is not None and h.pnl > 0 and h.code not in priority]
+    if order == "profit":
+        rest.sort(key=lambda h: -h.roi)
+    priority += [h.code for h in rest]
     rows = layout.rows.values() if layout else ()
     return {
         "max_names": compute_max_names(stock_value, cash, names_floor()),
@@ -130,7 +148,9 @@ def build_discipline(posture, holdings, layout):
         "adjust_required_before_buy": adjust > 0,
         "adjust_amount": adjust,
         "sellable": sellable,
+        "sell_order": order,
         "sell_priority": priority,
+        "adjust_day_buy": adjust_day_buy(),
         "buy_candidates": sorted(r.code for r in rows if "價值" in r.tiers),
     }
 

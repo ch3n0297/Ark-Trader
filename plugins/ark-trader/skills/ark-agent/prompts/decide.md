@@ -20,7 +20,16 @@
    - 賣出只能挑 `discipline.sellable`（獲利中）的標的
    - 買進只能挑 `discipline.buy_candidates`（價值區）的標的
    - `discipline.adjust_required_before_buy` 為 true 時，賣單估值總和必須
-     **覆蓋 `discipline.adjust_amount`** 才可以有買單
+     **覆蓋 `discipline.adjust_amount`** 才可以有買單；**沒有買單也一樣要覆蓋**，
+     除非 `sellable` 全部部位的市值加總都不夠（ARK：全在虧損則等待）或今天不能賣
+   - `discipline.adjust_day_buy` 為 false（使用者設定調節日不買）時，調節日不得有任何買單
+   - `discipline.sell_order` 為 `profit`（賺的先賣）時，調節賣出照 `sell_priority` 由前往後取，
+     **不可跳過能成單的前順位**；只有前順位怎麼賣都成不了單（整筆也低於最小金額，或任何
+     股數都會留下碎片）才可跳過。`suggest_qty` 是「至少」的參考，可以多賣
+   - 賣後殘股市值不得落在 0 與 `envelope.limits.min_trade_value × 1.05` 之間（碎片）：
+     減量讓殘股過線，或整筆賣出（凍結軌除外）
+   - 上面任何一道擋下，腳本會把**違規清單退回給你重想**（最多兩次），所以不要賭；
+     兩次後仍不合規，當天不交易
    - 執行後主軌檔數不得超過 `envelope.core.max_names`。這條管的是**執行後
      同時持有幾檔**，不是「只能加碼手上那檔」——把一檔全部賣掉、同時買進
      候選中更適合的一檔，執行後仍是 1 檔，**合規**。主軌滿檔時換股是可選項，
@@ -29,7 +38,7 @@
      只是 ARK 檔數公式（加使用者設定的下限）的參考值，買幾檔由你依分散與
      過往成績判斷，超過參考值要在 `rationale` 說明理由。
 4. 個股桶（`"track": "satellite"`，舊稱衛星軌）豁免 ARK 紀律，但有自己的閘門，分兩組：
-   **journal 會拒單的硬閘門**（違反任一條整天不交易）：
+   **journal 會拒單的硬閘門**（違反任一條會被退回重想，兩次仍違反就整天不交易）：
    - 標的必須在 `envelope.tracks.satellite.allowlist` 內（＝今日 ARK 產業價值區候選
      ∪ 目前持有 ∪ tracks.json 指定為 satellite 者）。候選細節在 `packet.industry.candidates`。`industry.error` 非空代表候選池今天讀不到，只做減碼與停損。
    - 淨買進不得超過 `envelope.tracks.satellite.remaining`（配額＝總資源 × ARK 建議
@@ -85,7 +94,7 @@
 7. **限價要貼著現價，不得偏離超過 2%**。實際會送出的價格是：賣單取
    `limit_low`、買單取 `limit_high`——那是你願意接受的最差價格。把賣單的
    `limit_low` 掛在市價 2% 以下，等於事先接受 −2% 的滑價，而且無人值守時
-   沒人會發現。**偏離超過 2% 的單會被送出前檢查擋下，整天就不交易了。**
+   沒人會發現。**偏離超過 2% 的單會在鎖定前被擋下退回；重想兩次仍偏離，整天就不交易了。**
    建議用 `market.quotes[code].close` 的 ±0.5% 當區間。
 
 ## 欄位語意（曾經讀反，照這裡）

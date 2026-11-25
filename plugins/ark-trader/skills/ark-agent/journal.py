@@ -211,6 +211,92 @@ def _validate_frozen(frz, envelope, packet):
     return out
 
 
+FRAGMENT_MARGIN = 1.05   # 賣後殘股市值要高出最小可交易金額 5%，免得隔天小跌就成碎片
+
+
+def _min_trade_value(envelope):
+    return ((envelope or {}).get("limits") or {}).get("min_trade_value")
+
+
+def _adjust_day_violations(orders, packet, envelope):
+    """調節日（App 顯示參考調節 > 0）的義務。
+
+    賣單估值要覆蓋參考調節——有買單時是「先調節才可買」；沒有買單時也要，除非
+    獲利部位市值加總還不夠（ARK：一路看下去全在虧損則等待）或今天不能賣。
+    `discipline.adjust_day_buy` 為 false（使用者設定調節日不買）時不得有買單。
+    """
+    disc = packet["discipline"]
+    if not disc["adjust_required_before_buy"]:
+        return []
+    quotes = packet.get("market", {}).get("quotes", {})
+    positions = packet.get("account", {}).get("positions", {})
+    buys = [o for o in orders if o["action"] == "buy"]
+    out = []
+    if buys and disc.get("adjust_day_buy") is False:
+        out.append(f"調節日不買進（使用者設定），卻有 {len(buys)} 筆買單："
+                   f"{'、'.join(o['code'] for o in buys)}")
+    can_sell = envelope is None or envelope.get("can_sell", True)
+    capacity = sum(positions[c]["qty"] * quotes[c]["close"] for c in disc["sellable"]
+                   if c in positions and (quotes.get(c) or {}).get("close"))
+    sell_value = sum(o["qty"] * _est_price(o, quotes) for o in orders if o["action"] == "sell")
+    if sell_value < disc["adjust_amount"] and (buys or (can_sell and capacity >= disc["adjust_amount"])):
+        out.append(f"參考調節 {disc['adjust_amount']:,.0f} 未被賣單覆蓋（賣單估值 {sell_value:,.0f}，"
+                   f"獲利部位市值 {capacity:,.0f}）——App 紀律：調節日先賣到覆蓋參考調節")
+    return out
+
+
+def _fragment_violations(orders, positions, quotes, envelope):
+    """賣後殘股不得落在 0 與最小可交易金額 × 1.05 之間（碎片之後賣不出、也不進主軌計算）。
+    凍結軌本來就只准整筆清掉，不在此列。"""
+    floor = _min_trade_value(envelope)
+    if not floor:
+        return []
+    floor *= FRAGMENT_MARGIN
+    out = []
+    for o in orders:
+        if o["action"] != "sell" or track_of(o) == FROZEN or o["code"] not in positions:
+            continue
+        left = positions[o["code"]]["qty"] - o["qty"]
+        value = left * _est_price(o, quotes)
+        if 0 < left and value < floor:
+            out.append(f"賣出 {o['code']}×{o['qty']} 後殘 {left} 股約 {value:,.0f}，低於 {floor:,.0f}"
+                       f"（碎片）：減量讓殘股過線，或整筆賣出")
+    return out
+
+
+def _can_form_order(qty, price, min_value):
+    """持有 qty 股、價格 price，能不能賣出一筆合規的單（金額過最小值、殘股 0 或過線）。"""
+    floor = min_value * FRAGMENT_MARGIN
+    return any(q * price >= min_value and (qty == q or (qty - q) * price >= floor)
+               for q in range(1, qty + 1))
+
+
+def _sell_order_violations(orders, packet, envelope):
+    """`discipline.sell_order` 為 profit（使用者 2026-11-25：調節要賺的先賣）時，調節賣出
+    必須照 `sell_priority` 由前往後取；前順位成不了單（金額不足或必成碎片）才可跳過。
+    燈號必賣與凍結軌的賣單不是調節，不受順位約束。"""
+    disc = packet["discipline"]
+    if disc.get("sell_order") != "profit" or not disc["adjust_required_before_buy"]:
+        return []
+    quotes = packet.get("market", {}).get("quotes", {})
+    positions = packet.get("account", {}).get("positions", {})
+    exits = {x["code"] for x in ((envelope or {}).get("satellite") or {}).get("lamp_exits", ())}
+    sold = {o["code"] for o in orders
+            if o["action"] == "sell" and track_of(o) != FROZEN and o["code"] not in exits}
+    min_value = _min_trade_value(envelope) or 0.0
+    out = []
+    for i, code in enumerate(disc.get("sell_priority", ())):
+        later = [c for c in disc["sell_priority"][i + 1:] if c in sold]
+        if code in sold or not later:
+            continue
+        price = (quotes.get(code) or {}).get("close")
+        qty = (positions.get(code) or {}).get("qty", 0)
+        if price and _can_form_order(qty, price, min_value):
+            out.append(f"調節順位：跳過了能成單的 {code}（第 {i + 1} 順位），卻賣了後面的 "
+                       f"{'、'.join(later)}——賺的先賣，照 sell_priority 由前往後取")
+    return out
+
+
 def validate_orders(orders, packet, envelope=None):
     """硬規則驗證，回傳違規清單（空 = 合規）。
 
@@ -250,14 +336,9 @@ def validate_orders(orders, packet, envelope=None):
     if frz:
         violations += _validate_frozen(frz, envelope, packet)
 
-    buys = [o for o in orders if o["action"] == "buy"]
-    sells = [o for o in orders if o["action"] == "sell"]
-    if buys and disc["adjust_required_before_buy"]:
-        sell_value = sum(o["qty"] * _est_price(o, quotes) for o in sells)
-        if sell_value < disc["adjust_amount"]:
-            violations.append(
-                f"參考調節 {disc['adjust_amount']:,.0f} 未被賣單覆蓋"
-                f"（賣單估值 {sell_value:,.0f}）——App 紀律：先調節才可買")
+    violations += _adjust_day_violations(orders, packet, envelope)
+    violations += _fragment_violations(orders, positions, quotes, envelope)
+    violations += _sell_order_violations(orders, packet, envelope)
 
     # 檔數是 ARK 模型的概念，只算主軌部位；其餘三軌不在 ARK 的分配模型裡
     core_positions = set(positions) - non_core_codes(envelope)
@@ -272,6 +353,25 @@ def validate_orders(orders, packet, envelope=None):
         violations.append(
             f"執行後主軌將持有 {len(names_after)} 檔，超過檔數上限 {disc['max_names']}")
     return violations
+
+
+def check_decision(decision, packet, envelope):
+    """只驗不鎖：鎖定前的全部硬閘門（決策包綁定、ARK 紀律、送出前檢查）。
+
+    daily.py 在鎖定前跑它，違規就把清單退回決策模型重想——鎖定後才發現就只能
+    整天不交易（first-decision-wins，鎖定的決策不能改）。
+    """
+    import execute      # 延遲匯入：execute 在模組層匯入本檔
+    if packet is None:
+        return ["當日決策包不存在"]
+    if decision.get("packet_hash") != packet["hash"]:
+        return ["packet_hash 與當日決策包不符（決策依據的不是這份資料）"]
+    orders = decision.get("orders", [])
+    out = validate_orders(orders, packet, envelope)
+    if envelope is not None and orders:
+        out += execute.execution_guard(orders, envelope,
+                                       packet.get("market", {}).get("quotes", {}), packet["hash"])
+    return out
 
 
 def non_core_codes(envelope):
@@ -581,6 +681,8 @@ def main():
     rec.add_argument("decision_file", help="Agent 組好的決策 JSON 檔")
     rec.add_argument("--override", action="store_true",
                      help="硬規則違規仍寫入（entry 會帶 violations，紀律報告照列）")
+    chk = sub.add_parser("check", help="只驗不鎖：跑全部硬閘門，違規列出並以離開碼 2 結束")
+    chk.add_argument("decision_file", help="Agent 組好的決策 JSON 檔")
     st = sub.add_parser("settle", help="結算前一交易日的成交")
     st.add_argument("--date", help="以此日為「今天」（預設今天）")
     st.add_argument("--same-day", action="store_true",
@@ -609,6 +711,19 @@ def main():
             print("  ⚠️ 本日已有決策，這筆標記為 amended——evaluate 只認第一筆")
         for v in violations:
             print(f"  ⚠️ 違規（--override 已寫入）：{v}")
+        return 0
+
+    if args.cmd == "check":
+        with open(args.decision_file, encoding="utf-8") as fh:
+            decision = json.load(fh)
+        violations = check_decision(decision, packet_mod.load_packet(decision["date"]),
+                                    load_envelope(decision["date"]))
+        if violations:
+            print("🛑 未通過硬閘門：")
+            for v in violations:
+                print(f"  - {v}")
+            return 2
+        print("✅ 通過硬閘門")
         return 0
 
     if args.cmd == "settle":
