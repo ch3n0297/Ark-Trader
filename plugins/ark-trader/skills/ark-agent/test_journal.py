@@ -883,7 +883,9 @@ class TestCheckDecision(unittest.TestCase):
     """只驗不鎖：給 daily.py 在鎖定前把違規退回模型"""
 
     def test_合規回傳空清單(self):
-        self.assertEqual(journal.check_decision(decision([sell(low=1645.0, high=1655.0)]), PACKET, ENVELOPE), [])
+        d = {**decision([documented(sell(low=1645.0, high=1655.0))]),
+             "rules_applied": ["R-010"], "news_used": []}
+        self.assertEqual(journal.check_decision(d, PACKET, ENVELOPE), [])
 
     def test_送出前檢查也一起跑(self):
         v = journal.check_decision(decision([sell(low=1500.0, high=1510.0)]), PACKET, ENVELOPE)
@@ -910,3 +912,48 @@ class TestSellOrderGateReplay1124(unittest.TestCase):
     def test_跳過3044與2027被拒(self):
         v = journal.validate_orders([sell("00960", 126, 21.73, 21.83)], self.PK, ENVELOPE)
         self.assertTrue(any("3044" in x for x in v))
+
+
+def documented(order, reason="2308 升溫且獲利，賣 30 股 49,500 覆蓋參考調節 45,882"):
+    return {**order, "reason": reason, "rules_applied": ["R-010"],
+            "ark_basis": {"signal": "suggest_qty", "value": 30}}
+
+
+class TestDecisionDocumentation(unittest.TestCase):
+    """使用者 2026-11-25：決策單要寫清楚做了什麼——缺欄位就退回重寫，不靠複盤事後發現。"""
+
+    def check(self, dec):
+        return journal.check_decision(dec, PACKET, ENVELOPE)
+
+    def good(self, **kw):
+        d = decision([documented(sell(low=1645.0, high=1655.0))])
+        d.update({"rules_applied": ["R-010"], "news_used": [], **kw})
+        return d
+
+    def test_寫齊合規(self):
+        self.assertEqual(self.check(self.good()), [])
+
+    def test_缺整體理由被退回(self):
+        self.assertTrue(any("rationale" in x for x in self.check(self.good(rationale=" "))))
+
+    def test_委託缺理由被退回(self):
+        d = self.good()
+        d["orders"][0]["reason"] = ""
+        self.assertTrue(any("reason" in x for x in self.check(d)))
+
+    def test_委託缺ARK依據被退回(self):
+        d = self.good()
+        d["orders"][0].pop("ark_basis")
+        self.assertTrue(any("ark_basis" in x for x in self.check(d)))
+
+    def test_缺準則欄位被退回(self):
+        d = self.good()
+        d["orders"][0].pop("rules_applied")
+        d.pop("rules_applied")
+        v = self.check(d)
+        self.assertEqual(sum("rules_applied" in x for x in v), 2)
+
+    def test_不動作也要寫理由(self):
+        d = {**decision([]), "rationale": "", "rules_applied": [], "news_used": []}
+        pk = {**PACKET, "discipline": {**PACKET["discipline"], "adjust_required_before_buy": False}}
+        self.assertTrue(any("rationale" in x for x in journal.check_decision(d, pk, ENVELOPE)))

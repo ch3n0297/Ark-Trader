@@ -515,3 +515,40 @@ class TestCumulativeAttribution(unittest.TestCase):
         self.assertIn("T+20", text)
         self.assertIn("跨週", text)
         self.assertIn("-2.00%", text)                    # T+20 的超額有印出來
+
+
+class TestProcessAudit(unittest.TestCase):
+    """使用者 2026-11-25：複盤要順便審查每天的流程與決策單是否寫清楚、調節賣了哪幾檔。"""
+
+    PACKET = {"hash": "h", "ark": {"declared_count": 1, "holdings": {"2308": {"roi": 5.0, "suggest_qty": None}}},
+              "account": {"positions": {"2308": {"qty": 30}}},
+              "market": {"quotes": {"2308": {"close": 1650.0}}},
+              "discipline": {"adjust_required_before_buy": True, "adjust_amount": 1000.0,
+                             "sellable": ["2308"], "sell_priority": [], "max_names": 5,
+                             "names_cap": "advisory", "buy_candidates": []},
+              "news_scope": {"codes": ["2308"]}}
+    ENV = {"packet_hash": "h", "can_sell": True, "limits": {"min_trade_value": 1000.0},
+           "tracks": {t: {"codes": []} for t in ("core", "satellite", "inherited", "frozen")}}
+
+    def enriched(self, log_lines=(), points=()):
+        d = decision("2026-11-24", [order("2308", "sell", 30)], packet_hash="h")
+        cases = review.cases_from([d], {"orders": []}, "2026-11-24", "2026-11-24")
+        return review.enrich_cases(cases, [d], {"2026-11-24": self.PACKET},
+                                   {"2026-11-24": self.ENV}, {"2026-11-24": list(log_lines)},
+                                   {"2026-11-24": 0}, list(points))
+
+    def test_每則案例帶流程稽核與調節對照(self):
+        c = self.enriched()[0]
+        status = {s["step"]: s["status"] for s in c["audit"]}
+        self.assertEqual(status["決策包"], "❌")                 # 調節日沒讀到逐檔建議
+        self.assertEqual(status["送單"], "❌")                   # 有單沒有送單紀錄
+        self.assertEqual(c["adjust"]["rows"][0]["code"], "2308")
+
+    def test_報告列出稽核總表與每日資金(self):
+        cases = self.enriched(points=[{"date": "2026-11-24", "total": 100.0, "cash": 10.0}])
+        text = review.render_audit_summary(cases) + review.render(cases, [], 5)
+        self.assertIn("## 流程稽核總表", text)
+        self.assertIn("2026-11-24　決策包", text)
+        self.assertIn("流程稽核", text)
+        self.assertIn("調節對照", text)
+        self.assertIn("資金　淨值 100", text)

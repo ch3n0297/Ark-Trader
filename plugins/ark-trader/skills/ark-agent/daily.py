@@ -280,7 +280,7 @@ CODEX_DECISION_SUFFIX = """
 """
 
 
-def model_command(cli, prompt, model, tools, effort=""):
+def model_command(cli, prompt, model, tools, effort="", agents=None):
     """組模型 CLI 的指令列。兩種 CLI 各一個分支，都只讓模型「讀資料、產出決策」：
 
     - claude：`claude -p`，只給 `tools`（不含 Bash），由模型用 Write 寫決策檔。
@@ -305,6 +305,7 @@ def model_command(cli, prompt, model, tools, effort=""):
                 "--disable-slash-commands",
                 "--tools", *tools,
                 "--allowedTools", *tools,
+                *(["--agents", json.dumps(agents, ensure_ascii=False)] if agents else []),
                 "--permission-mode", "acceptEdits",
                 "--output-format", "text"]
     if cli == CODEX:
@@ -419,7 +420,20 @@ def run(mode, *args):
 
 
 DECIDE_TOOLS = ("Read", "Write", "WebSearch", "WebFetch")
-REVIEW_TOOLS = ("Read", "Write", "Edit")       # 改準則檔要 Edit；複盤不上網
+REVIEW_TOOLS = ("Read", "Write", "Edit", "Agent")   # 改準則檔要 Edit；Agent 只叫得到下面的子代理；複盤不上網
+# 複盤用的核對子代理（使用者 2026-11-25：讓複盤的 Fable 調用 Haiku 驗證流程）。只讀，
+# 核對決策單引用的數字與決策包是否一致；判斷對錯仍是複盤層的事。
+REVIEW_AGENTS = {"process-verifier": {
+    "description": "核對某個決策日的決策單：reason 引用的數字是否與決策包一致、欄位是否寫齊。只讀檔、只回報不一致處。",
+    "prompt": ("你是 ark-agent 的流程核對員。讀指定日期的決策檔、決策包與執行邊界（JSON；決策單裡 envelope.* "
+               "的數字在執行邊界檔，不在決策包），逐筆核對每筆委託 reason "
+               "裡引用的價格、股數、金額、報酬率、建議調節股數、參考調節金額，與決策包對應欄位是否一致；"
+               "檢查 rationale、reason、ark_basis、rules_applied 是否寫齊。只列出不一致或缺漏處，每項附檔案中的"
+               "實際值；全部一致就回「無不一致」。不要評論決策好壞。"),
+    "tools": ["Read"],
+    "model": "haiku"}}
+REVIEW_RETRIES = 2      # 檢討記錄缺段落或漏回應稽核時，退回複盤層補寫的次數上限
+REVIEW_HEADINGS = ("## 流程稽核", "## 流程錯誤與修正", "## 建議升閘門", "## 準則變更清單", "## 下週要觀察什麼")
 
 
 def read_keychain(service):
@@ -443,7 +457,7 @@ def model_env(cli, service, env, read_key=read_keychain):
     return {**env, "ANTHROPIC_API_KEY": read_key(service)}
 
 
-def ask_model(mode, prompt, model, tools=DECIDE_TOOLS, cwd=STATE, cli=CLAUDE):
+def ask_model(mode, prompt, model, tools=DECIDE_TOOLS, cwd=STATE, cli=CLAUDE, agents=None):
     """LLM 插槽：只給讀檔／寫檔／查新聞，**不給 Bash**——它無法自行送單或改紀錄
     （codex 則是唯讀沙箱，見 model_command）。回傳 (離開碼, 輸出)，輸出同時進 daily.log。
 
@@ -455,7 +469,7 @@ def ask_model(mode, prompt, model, tools=DECIDE_TOOLS, cwd=STATE, cli=CLAUDE):
     （把內容附加到提示後），繼承到一條不會關的 pipe／socket 就永遠卡住。
     """
     cmd = model_command(cli, prompt, model, tools,
-                        effort=CLAUDE_EFFORT if cli == CLAUDE else "")
+                        effort=CLAUDE_EFFORT if cli == CLAUDE else "", agents=agents)
     try:
         env = model_env(cli, API_KEY_KEYCHAIN, os.environ, read_key=read_keychain)
     except RuntimeError as exc:
@@ -781,6 +795,34 @@ def append_review_record(record, path=None):
         fh.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
+def report_items(report_text):
+    """從複盤報告讀出案例日期與流程稽核失敗 [(日期, 步驟)]，供核對檢討記錄。"""
+    dates = re.findall(r"^## (\d{4}-\d{2}-\d{2})　", report_text, re.M)
+    fails = re.findall(r"^- (\d{4}-\d{2}-\d{2})　([^：]+)：", report_text, re.M)
+    return sorted(set(dates)), fails
+
+
+def _date_forms(date):
+    m, d = date[5:7], date[8:10]
+    return (date, f"{m}-{d}", f"{m}/{d}", f"{int(m)}/{int(d)}")
+
+
+def _section(text, heading):
+    m = re.search(rf"^{re.escape(heading)}.*?$(.*?)(?=^## |\Z)", text, re.M | re.S)
+    return m.group(1) if m else None
+
+
+def review_doc_violations(doc, dates, fails):
+    """檢討記錄缺什麼：必備段落、每個案例日、稽核總表每一項 ❌ 的回應（寫在 ## 流程稽核）。"""
+    out = [f"缺段落 {h}" for h in REVIEW_HEADINGS if not re.search(rf"^{re.escape(h)}", doc, re.M)]
+    out += [f"沒有寫到案例日 {d}" for d in dates if not any(f in doc for f in _date_forms(d))]
+    audit_text = _section(doc, "## 流程稽核") or ""
+    out += [f"## 流程稽核 沒有回應 {d} 的「{step}」"
+            for d, step in fails
+            if step not in audit_text or not any(f in audit_text for f in _date_forms(d))]
+    return out
+
+
 def review(date):
     """週複盤：本週案例 → 模型檢討並更新準則 → 驗準則檔 → commit → 通知。
 
@@ -819,27 +861,42 @@ def review(date):
         prompt = render_review_prompt(fh.read(), report, rules, doc, date, gates_path=gates_path)
 
     cwd = os.path.dirname(rules)          # acceptEdits 只自動放行工作目錄內的改動
-    # 複盤固定走 claude（REVIEW_MODEL）：要 Edit 準則檔，codex 的唯讀沙箱做不到
-    rc, out = ask_model(mode, prompt, REVIEW_MODEL, tools=REVIEW_TOOLS, cwd=cwd)
-    successor = fallback_model(rc, out, REVIEW_MODEL, FALLBACK_MODEL)
-    if successor:
-        notify(mode, f"⚠️ {REVIEW_MODEL} 額度耗盡，改用 {successor} 重試")
-        rc, out = ask_model(mode, prompt, successor, tools=REVIEW_TOOLS, cwd=cwd)
-    # 先驗閘門：模型跑完就可能已經改壞 gates.json，任何提前 return 都不能跳過還原
-    if guard_gates(gates_path, gates_before, mode):
-        notify(mode, "⚠️ 閘門檔被改到區間外，已還原；準則檔照常")
-    if rc != 0:
-        notify(mode, "🛑 複盤失敗（claude 非零離開）")
-        return 1
+    expected = report_items(_read(report) if os.path.exists(report) else "")
+    current = prompt
+    for attempt in range(REVIEW_RETRIES + 1):
+        # 複盤固定走 claude（REVIEW_MODEL）：要 Edit 準則檔，codex 的唯讀沙箱做不到
+        rc, out = ask_model(mode, current, REVIEW_MODEL, tools=REVIEW_TOOLS, cwd=cwd,
+                            agents=REVIEW_AGENTS)
+        successor = fallback_model(rc, out, REVIEW_MODEL, FALLBACK_MODEL)
+        if successor:
+            notify(mode, f"⚠️ {REVIEW_MODEL} 額度耗盡，改用 {successor} 重試")
+            rc, out = ask_model(mode, current, successor, tools=REVIEW_TOOLS, cwd=cwd,
+                                agents=REVIEW_AGENTS)
+        # 先驗閘門：模型跑完就可能已經改壞 gates.json，任何提前 return 都不能跳過還原
+        if guard_gates(gates_path, gates_before, mode):
+            notify(mode, "⚠️ 閘門檔被改到區間外，已還原；準則檔照常")
+        if rc != 0:
+            notify(mode, "🛑 複盤失敗（claude 非零離開）")
+            return 1
 
-    if not rules_intact(before, _read(rules)):
-        with open(rules, "w", encoding="utf-8") as fh:
-            fh.write(before)
-        notify(mode, "🛑 準則檔被改壞（編號消失或格式解析不到），已從備份還原")
-        return 1
-    if not os.path.exists(doc):
-        notify(mode, f"🛑 檢討記錄未產生：{doc}")
-        return 1
+        if not rules_intact(before, _read(rules)):
+            with open(rules, "w", encoding="utf-8") as fh:
+                fh.write(before)
+            notify(mode, "🛑 準則檔被改壞（編號消失或格式解析不到），已從備份還原")
+            return 1
+        if not os.path.exists(doc):
+            notify(mode, f"🛑 檢討記錄未產生：{doc}")
+            return 1
+        missing = review_doc_violations(_read(doc), *expected)
+        if not missing:
+            break
+        if attempt == REVIEW_RETRIES:
+            notify(mode, f"🛑 檢討記錄退回 {REVIEW_RETRIES} 次仍不完整，不算完成：{'；'.join(missing)[:200]}")
+            return 1
+        notify(mode, f"⚠️ 檢討記錄缺 {len(missing)} 項，退回複盤層補寫（第 {attempt + 1}／{REVIEW_RETRIES} 次）")
+        current = (f"{prompt}\n\n## 上一版檢討記錄被退回（第 {attempt + 1} 次）\n\n"
+                   f"`{doc}` 已存在，用 Edit 補上下列缺漏，其餘不必重寫：\n\n"
+                   + "\n".join(f"- {m}" for m in missing))
     commit_files(mode, [rules, doc] + ([gates_path] if os.path.exists(gates_path) else []),
                 f"決策複盤 {date}")
     # 只有走到這裡（模型零離開、準則完整、檢討檔存在）才算完成。commit 失敗不影響：
