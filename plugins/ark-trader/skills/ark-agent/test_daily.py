@@ -482,6 +482,10 @@ class TestCompletedReviews(unittest.TestCase):
         self.assertEqual(done, [])
 
 
+COMPLETE_DOC = "\n".join(f"{h}\n無\n" for h in (
+    "## 流程稽核", "## 流程錯誤與修正", "## 建議升閘門", "## 準則變更清單", "## 下週要觀察什麼"))
+
+
 class TestReviewRecordsOnlyOnSuccess(unittest.TestCase):
     """失敗的複盤嘗試即使已寫出檢討檔，也不能留下成功紀錄、不能推進下次起日。"""
 
@@ -503,9 +507,9 @@ class TestReviewRecordsOnlyOnSuccess(unittest.TestCase):
         import gates
         doc = daily.review_doc_path(self.rules, self.DATE)
 
-        def fake_model(mode, prompt, model, tools=None, cwd=None):
+        def fake_model(mode, prompt, model, tools=None, cwd=None, **kw):
             with open(doc, "w", encoding="utf-8") as fh:
-                fh.write("模型先寫出的檢討記錄")
+                fh.write("模型先寫出的檢討記錄\n" + COMPLETE_DOC)
             if break_rules:
                 with open(self.rules, "w", encoding="utf-8") as fh:
                     fh.write("# 決策準則\n（編號被刪光）\n")
@@ -581,8 +585,8 @@ class TestDecisionCli(unittest.TestCase):
     def test_claude複盤工具組含Edit(self):
         cmd = daily.model_command("claude", self.PROMPT, "fable", daily.REVIEW_TOOLS)
         i = cmd.index("--tools")
-        self.assertEqual(cmd[i + 1:i + 4], ["Read", "Write", "Edit"])
-        self.assertEqual(cmd[i + 4], "--allowedTools")
+        self.assertEqual(cmd[i + 1:i + 5], ["Read", "Write", "Edit", "Agent"])   # Agent 只為叫核對子代理
+        self.assertEqual(cmd[i + 5], "--allowedTools")
 
     def test_codex用exec_唯讀沙箱_不讀個人設定(self):
         cmd = daily.model_command("codex", self.PROMPT, "gpt-5", daily.DECIDE_TOOLS)
@@ -995,3 +999,105 @@ class TestDecisionRetry(unittest.TestCase):
         self.assertEqual(result, 1)
         self.assertEqual(len(prompts), 1)
         self.assertEqual(records, [])
+
+
+REPORT = """複盤區間 2026-11-23 ～ 2026-11-25　案例 2 則
+
+## 流程稽核總表
+- 2026-11-24　決策包：調節日沒讀到任何逐檔建議調節
+
+## 2026-11-24　紀律分 100%
+## 2026-11-25　紀律分 100%
+"""
+
+
+class TestReviewDocGate(unittest.TestCase):
+    """使用者 2026-11-25：複盤也要硬閘門——漏回應稽核或缺段落就退回重寫。"""
+
+    def test_從報告讀出案例日與稽核失敗(self):
+        dates, fails = daily.report_items(REPORT)
+        self.assertEqual(dates, ["2026-11-24", "2026-11-25"])
+        self.assertEqual(fails, [("2026-11-24", "決策包")])
+
+    def test_完整的檢討記錄通過(self):
+        doc = ("## 11-24\n## 11/25\n" + COMPLETE_DOC.replace(
+            "## 流程稽核\n無", "## 流程稽核\n- 11-24 決策包：先讀庫存後運算，已修"))
+        self.assertEqual(daily.review_doc_violations(doc, *daily.report_items(REPORT)), [])
+
+    def test_缺段落與漏回應都列出(self):
+        v = daily.review_doc_violations("## 2026-11-24\n## 流程稽核\n無\n", *daily.report_items(REPORT))
+        self.assertTrue(any("## 建議升閘門" in x for x in v))
+        self.assertTrue(any("2026-11-25" in x for x in v))          # 案例日沒寫到
+        self.assertTrue(any("決策包" in x for x in v))              # 稽核 ❌ 沒回應
+
+
+class TestReviewRetry(unittest.TestCase):
+    DATE = "2026-11-27"
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.state = os.path.join(self.tmp, "state")
+        os.makedirs(os.path.join(self.state, "reviews"))
+        with open(os.path.join(self.state, "reviews", f"{self.DATE}.txt"), "w", encoding="utf-8") as fh:
+            fh.write(REPORT)
+        self.docs = os.path.join(self.tmp, "docs")
+        os.makedirs(os.path.join(self.docs, "decision-reviews"))
+        self.rules = os.path.join(self.docs, "decision-rules.md")
+        with open(self.rules, "w", encoding="utf-8") as fh:
+            fh.write("# 決策準則\n\n### R-001 甲\n內容\n")
+
+    def run_review(self, docs):
+        import packet
+        import gates
+        doc = daily.review_doc_path(self.rules, self.DATE)
+        prompts, kws = [], []
+
+        def fake_model(mode, prompt, model, tools=None, cwd=None, **kw):
+            prompts.append(prompt)
+            kws.append(kw)
+            with open(doc, "w", encoding="utf-8") as fh:
+                fh.write(docs[min(len(prompts), len(docs)) - 1])
+            return 0, "結論"
+        noop = lambda *a, **k: None
+        with mock.patch.object(daily, "STATE", self.state), \
+             mock.patch.object(daily, "in_window", return_value=True), \
+             mock.patch.object(daily, "run", lambda mode, *a: 0), \
+             mock.patch.object(daily, "ask_model", fake_model), \
+             mock.patch.object(daily, "notify", noop), \
+             mock.patch.object(daily, "log", noop), \
+             mock.patch.object(daily, "commit_files", noop), \
+             mock.patch.object(packet, "RULES_PATH", self.rules), \
+             mock.patch.object(gates, "default_path",
+                               return_value=os.path.join(self.tmp, "gates.json")):
+            result = daily.review(self.DATE)
+            records = daily.load_review_records()
+        return result, prompts, kws, records
+
+    GOOD = "## 11-24\n## 11-25\n" + COMPLETE_DOC.replace("## 流程稽核\n無", "## 流程稽核\n11-24 決策包：已修")
+
+    def test_缺漏就退回補寫_補齊才算完成(self):
+        result, prompts, kws, records = self.run_review(["只寫了一句", self.GOOD])
+        self.assertEqual(result, 0)
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("## 流程稽核", prompts[1])
+        self.assertTrue(records and records[-1]["ok"])
+        self.assertIn("process-verifier", kws[0]["agents"])            # 帶 Haiku 子代理
+
+    def test_退回次數用完仍缺_不算完成(self):
+        result, prompts, _, records = self.run_review(["只寫了一句"])
+        self.assertEqual(result, 1)
+        self.assertEqual(len(prompts), 1 + daily.REVIEW_RETRIES)
+        self.assertEqual(records, [])
+
+
+class TestReviewAgents(unittest.TestCase):
+    def test_複盤可叫Haiku子代理且子代理只讀(self):
+        cmd = daily.model_command("claude", "p", "fable", daily.REVIEW_TOOLS, agents=daily.REVIEW_AGENTS)
+        agents = json.loads(cmd[cmd.index("--agents") + 1])
+        self.assertEqual(agents["process-verifier"]["model"], "haiku")
+        self.assertEqual(agents["process-verifier"]["tools"], ["Read"])
+        self.assertIn("Agent", daily.REVIEW_TOOLS)
+        self.assertNotIn("Agent", daily.DECIDE_TOOLS)
+
+    def test_決策層不帶子代理(self):
+        self.assertNotIn("--agents", daily.model_command("claude", "p", "fable", daily.DECIDE_TOOLS))

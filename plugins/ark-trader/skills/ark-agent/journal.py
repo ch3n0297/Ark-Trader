@@ -355,6 +355,29 @@ def validate_orders(orders, packet, envelope=None):
     return violations
 
 
+def documentation_violations(decision):
+    """決策單要寫清楚做了什麼（使用者 2026-11-25）：複盤靠這些欄位歸因與稽核，
+    缺了就只能事後猜。只查有沒有寫，不判斷寫得對不對——那是複盤的事。"""
+    def blank(v):
+        return not isinstance(v, str) or not v.strip()
+    out = []
+    if blank(decision.get("rationale")):
+        out.append("決策缺 rationale（整體判斷理由；不動作也要寫為什麼）")
+    if not isinstance(decision.get("rules_applied"), list):
+        out.append("決策缺 rules_applied（當天用到的準則，沒有就填 []）")
+    if not isinstance(decision.get("news_used"), list):
+        out.append("決策缺 news_used（查過的新聞，沒有就填 []）")
+    for o in decision.get("orders", []):
+        name = f"{o.get('action')} {o.get('code')}"
+        if blank(o.get("reason")):
+            out.append(f"{name} 缺 reason（為什麼是這檔、這個量、這個限價）")
+        if not isinstance(o.get("ark_basis"), dict) or not o["ark_basis"].get("signal"):
+            out.append(f"{name} 缺 ark_basis.signal（依據哪個 ARK 訊號）")
+        if not isinstance(o.get("rules_applied"), list):
+            out.append(f"{name} 缺 rules_applied（決定這筆單的準則，沒有就填 []）")
+    return out
+
+
 def check_decision(decision, packet, envelope):
     """只驗不鎖：鎖定前的全部硬閘門（決策包綁定、ARK 紀律、送出前檢查）。
 
@@ -367,7 +390,7 @@ def check_decision(decision, packet, envelope):
     if decision.get("packet_hash") != packet["hash"]:
         return ["packet_hash 與當日決策包不符（決策依據的不是這份資料）"]
     orders = decision.get("orders", [])
-    out = validate_orders(orders, packet, envelope)
+    out = documentation_violations(decision) + validate_orders(orders, packet, envelope)
     if envelope is not None and orders:
         out += execute.execution_guard(orders, envelope,
                                        packet.get("market", {}).get("quotes", {}), packet["hash"])

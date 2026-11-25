@@ -21,17 +21,41 @@ import argparse
 import datetime as dt
 import json
 import os
+import re
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.abspath(os.path.join(HERE, "..", "..", "lib")))
 
+import audit     # noqa: E402
+import equity    # noqa: E402
 import evaluate  # noqa: E402
 import journal   # noqa: E402
 import market    # noqa: E402
 import packet as packet_mod  # noqa: E402
 
 ENVELOPE_DIR = os.path.expanduser("~/.ark-toolkit/agent/envelopes")
+DECISION_DIR = os.path.expanduser("~/.ark-toolkit/agent/decisions")
+LOG = os.path.expanduser("~/.ark-toolkit/agent/daily.log")
+_STAMP = re.compile(r"^(\d{4}-\d{2}-\d{2}) \d{2}:\d{2}:\d{2} \[")
+
+
+def log_lines_by_date(path, dates):
+    """daily.log 裡各日期的時間戳行（daily.py 的 log／notify 都帶時間戳；子程式輸出不帶，不收）。"""
+    out = {d: [] for d in dates}
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                m = _STAMP.match(line)
+                if m and m.group(1) in out:
+                    out[m.group(1)].append(line.rstrip("\n"))
+    return out
+
+
+def rejected_counts(directory, dates):
+    """各日被硬閘門退回的決策版數（decisions/<date>.rejected-N.json）。"""
+    names = os.listdir(directory) if os.path.isdir(directory) else []
+    return {d: sum(n.startswith(f"{d}.rejected-") for n in names) for d in dates}
 
 
 def load_envelope(date, directory=ENVELOPE_DIR):
@@ -167,6 +191,70 @@ def _decision_case(decision, fill_entry, order_rows, adherence_row, context=None
     }
 
 
+def enrich_cases(cases, entries, packets, envelopes, logs, rejected, points):
+    """每則案例加上流程稽核、調節對照與當日資金（使用者 2026-11-25：複盤要審查每天的流程）。
+
+    logs／rejected 以日期為鍵：當日 daily.log 的時間戳行、被硬閘門退回的決策版數。
+    """
+    decisions = {(e["date"], e.get("ts")): e for e in entries if e.get("type") == "decision"}
+    executions, fills = {}, {}
+    for e in entries:
+        if e.get("type") == "execution":
+            executions.setdefault(e["date"], []).append(e)
+        elif e.get("type") == "fill" and e.get("decision_ref"):
+            fills.setdefault(e["decision_ref"], e)
+    out = []
+    for c in cases:
+        date = c["date"]
+        pk, env = packets.get(date), envelopes.get(date)
+        dec = None if c.get("missed") else decisions.get((date, c.get("ts")))
+        steps = audit.audit_day(
+            date, packet=pk, envelope=env, decision=dec,
+            missed=c.get("reason") if c.get("missed") else None,
+            executions=executions.get(date, []), fill=fills.get(date),
+            rejected=rejected.get(date, 0), log_lines=logs.get(date, []),
+            settle_due=any(d > date for d in packets))
+        out.append({**c, "audit": steps, "adjust": audit.adjust_view(pk, env, dec),
+                    "funds": audit.funds_line(points, date)})
+    return out
+
+
+def render_audit_summary(cases):
+    """報告開頭的稽核總表：每一項 ❌ 一行，複盤層要在檢討記錄逐條回應。"""
+    out = ["## 流程稽核總表"]
+    bad = [(c["date"], s) for c in cases for s in audit.failures(c.get("audit") or [])]
+    if not bad:
+        out.append("本期每天的流程都通過機械稽核。")
+    for date, s in bad:
+        out.append(f"- {date}　{s['step']}：{s['detail'] or '未通過'}")
+    return "\n".join(out) + "\n"
+
+
+def _render_process(c):
+    out = []
+    if c.get("funds"):
+        f = c["funds"]
+        change = f"（{f['change']:+,.0f}）" if f.get("change") is not None else ""
+        dd = f"｜自峰值 {f['drawdown']:+.2%}" if f.get("drawdown") is not None else ""
+        out.append(f"資金　淨值 {f['total']:,.0f}{change}｜現金 {f.get('cash') or 0:,.0f}{dd}")
+    if c.get("audit"):
+        out.append("流程稽核　" + "　".join(f"{s['status']}{s['step']}" for s in c["audit"]))
+        out += [f"　　　　　{s['status']} {s['step']}：{s['detail']}"
+                for s in c["audit"] if s["detail"] and s["status"] != audit.OK]
+    a = c.get("adjust")
+    if a:
+        out.append(f"調節對照　參考調節 {a['adjust_amount'] or 0:,.0f}｜賣單覆蓋 {a['covered']:,.0f}"
+                   f"｜順位（{a['sell_order']}）{'、'.join(a['sell_priority']) or '空'}")
+        for r in a["rows"]:
+            roi = f"{r['roi']:+.2f}%" if r["roi"] is not None else "?"
+            out.append(f"　　　　　{r['code']:<8}{roi:>8}　持有 {r['qty']}　建議 "
+                       f"{'≥' + str(r['suggest_qty']) if r['suggest_qty'] is not None else '–'}"
+                       f"　賣 {r['sold']}{'' if r['feasible'] else '　（成不了單）'}")
+        if a["skipped_higher_roi"]:
+            out.append(f"　　　　　⚠️ 跳過報酬率較高、能成單的：{'、'.join(a['skipped_higher_roi'])}")
+    return out
+
+
 def rule_performance(cases, horizon):
     """依採用的準則分組算前瞻報酬——準則要能被自己的損益推翻。
 
@@ -280,6 +368,7 @@ def render(cases, perf, horizon):
         if c.get("missed"):
             out.append(f"\n## {c['date']}　❌ 缺席")
             out.append(f"原因：{c.get('reason')}")
+            out += _render_process(c)
             continue
         flags = []
         if c["amended"]:
@@ -293,6 +382,7 @@ def render(cases, perf, horizon):
                    + (f"　⚠️ {'、'.join(flags)}" if flags else ""))
         if c["rules_applied"]:
             out.append(f"採用準則：{'、'.join(c['rules_applied'])}")
+        out += _render_process(c)
         out += _render_context(c.get("context"), c["orders"])
         out.append(f"\n當時的判斷：{c['rationale']}")
         for o in c["orders"]:
@@ -444,6 +534,10 @@ def main():
                                    dividends, orders_of=all_orders)
     contexts = {d: build_context(pk, load_envelope(d)) for d, pk in packets.items()}
     cases = cases_from(entries, report, since, until, contexts)
+    dates = {c["date"] for c in cases}
+    cases = enrich_cases(cases, entries, packets, {d: load_envelope(d) for d in dates},
+                         log_lines_by_date(LOG, dates), rejected_counts(DECISION_DIR, dates),
+                         equity.load_points())
     perf = rule_performance(cases, args.horizon)
     all_cases = cases_from(entries, report, first, until, contexts)
     if args.json:
@@ -456,7 +550,8 @@ def main():
     else:
         text = ((price_gaps_line(gaps) + "\n\n" if gaps else "")
                 + satellite_evaluated_line(report) + "\n\n"
-                + f"複盤區間 {since} ～ {until}　案例 {len(cases)} 則\n"
+                + f"複盤區間 {since} ～ {until}　案例 {len(cases)} 則\n\n"
+                + render_audit_summary(cases)
                 + render(cases, perf, args.horizon)
                 + render_cumulative(all_cases, first, until))
     if args.out:

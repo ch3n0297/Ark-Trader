@@ -28,6 +28,9 @@
      股數都會留下碎片）才可跳過。`suggest_qty` 是「至少」的參考，可以多賣
    - 賣後殘股市值不得落在 0 與 `envelope.limits.min_trade_value × 1.05` 之間（碎片）：
      減量讓殘股過線，或整筆賣出（凍結軌除外）
+   - **決策單要寫清楚**：`rationale`（不動作也要寫）、`rules_applied`、`news_used`，以及每筆的
+     `reason`、`ark_basis.signal`、`rules_applied` 都要有（沒有就填 `[]`），缺一樣就退回；
+     週複盤會再用另一個模型逐筆核對 `reason` 引用的數字與決策包是否一致
    - 上面任何一道擋下，腳本會把**違規清單退回給你重想**（最多兩次），所以不要賭；
      兩次後仍不合規，當天不交易
    - 執行後主軌檔數不得超過 `envelope.core.max_names`。這條管的是**執行後
