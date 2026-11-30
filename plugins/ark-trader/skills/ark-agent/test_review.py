@@ -379,6 +379,34 @@ class TestRenderOrderRules(unittest.TestCase):
         self.assertIn("準則　R-002、R-004", text)
 
 
+class TestRenderRuleFeedback(unittest.TestCase):
+    """決策層回報「這條準則今天前提不成立／不清楚」與它讀了哪些歷史段落——
+    複盤靠這兩項改準則的前提與原因，不印出來就等於沒回報。"""
+
+    def cases(self, **extra):
+        return review.cases_from([decision("2026-12-01", **extra)],
+                                 {"orders": [], "adherence": {"days": []}}, None, None)
+
+    def test_案例印出準則回報與讀過的參考(self):
+        text = review.render(self.cases(
+            rule_feedback=[{"rule": "R-010", "kind": "premise_unmet",
+                            "note": "參考調節低於最小金額"}],
+            refs_read=["R-010 歷史段落"]), {}, 5)
+        self.assertIn("準則回報：R-010〔premise_unmet〕參考調節低於最小金額", text)
+        self.assertIn("讀過的參考：R-010 歷史段落", text)
+
+    def test_沒有回報就不印(self):
+        text = review.render(self.cases(), {}, 5)
+        self.assertNotIn("準則回報", text)
+        self.assertNotIn("讀過的參考", text)
+
+    def test_回報格式不對也不讓複盤報告壞掉(self):
+        text = review.render(self.cases(rule_feedback=["R-002 不清楚", {"note": "沒寫編號"}],
+                                        refs_read="R-002"), {}, 5)
+        self.assertIn("準則回報：R-002 不清楚", text)
+        self.assertIn("準則回報：?〔?〕沒寫編號", text)
+
+
 class TestExecLabel(unittest.TestCase):
     """`no_fill` 不等於「沒成交」——當日複盤時多半只是還沒對回（成交對回要等
     隔日 settle）。印成「未成交」會讓複盤誤判委託失敗，那是危險的誤讀。"""
