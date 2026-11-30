@@ -162,6 +162,41 @@ def _validate_satellite(sat, envelope, quotes, positions):
     return out
 
 
+def _below_high(code, market, bars=20):
+    """現價距近 `bars` 個交易日最高收盤的幅度（0.12＝低 12%）；日線不足回 None。"""
+    daily = market.get("recent_daily", {}).get(code, [])[-bars:]
+    closes = [b["close"] for b in daily if b.get("close")]
+    if len(closes) < bars:
+        return None
+    now = (market.get("quotes", {}).get(code) or {}).get("close") or closes[-1]
+    return max(0.0, 1 - now / max(closes))
+
+
+def _relative_weakness_violations(sat, packet, envelope):
+    """大盤在高點、個股卻自己跌深＝相對弱勢，個股桶不買。
+
+    門檻來自 gates.json 的 relative_weakness（沒設就沒有這道閘門）。任一邊的日線
+    不足以算出距離就不擋——算不出來不等於弱勢，那種情況留給決策層照準則處理。
+    """
+    rw = (envelope or {}).get("satellite", {}).get("relative_weakness")
+    buys = [o for o in sat if o["action"] == "buy"]
+    if not rw or not buys:
+        return []
+    import packet as packet_mod      # 延遲匯入，與 settle_day 同
+    market = packet.get("market", {})
+    index = _below_high(packet_mod.BENCHMARK, market)
+    if index is None or index >= rw["index_within"] - 1e-9:
+        return []
+    out = []
+    for code in dict.fromkeys(o["code"] for o in buys):
+        own = _below_high(code, market)
+        if own is not None and own >= rw["stock_below"] - 1e-9:
+            out.append(f"{code} 屬相對弱勢，個股桶不買：{packet_mod.BENCHMARK} 距 20 日最高收盤僅 "
+                       f"{index:.1%}（門檻 {rw['index_within']:.0%} 內算高點），{code} 卻低 {own:.1%}"
+                       f"（門檻 {rw['stock_below']:.0%}）。名額與配額留著，不必改買別檔")
+    return out
+
+
 def _required_lamp_exits(sat, envelope):
     """`envelope.satellite.lamp_exits`（確認無燈號、且在使用者設定的範圍內）必須整筆賣出。
 
@@ -332,6 +367,7 @@ def validate_orders(orders, packet, envelope=None):
                               f"有波動耗損，不可放進沒有停損的主軌（衛星軌才行）")
     if sat:
         violations += _validate_satellite(sat, envelope, quotes, positions)
+        violations += _relative_weakness_violations(sat, packet, envelope)
     violations += _required_lamp_exits(sat, envelope)
     if frz:
         violations += _validate_frozen(frz, envelope, packet)

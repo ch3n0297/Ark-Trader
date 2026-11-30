@@ -138,3 +138,39 @@ class TestDefaultPath(unittest.TestCase):
         finally:
             os.environ.clear()
             os.environ.update(old)
+
+
+class TestRelativeWeakness(unittest.TestCase):
+    """相對弱勢門檻：選用、使用者設定；複盤層不可改。"""
+    RW = {"index_within": 0.03, "stock_below": 0.10}
+
+    def _load(self, data):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "gates.json")
+            with open(p, "w", encoding="utf-8") as fh:
+                json.dump(data, fh)
+            return gates.load(p)
+
+    def test_預設沒有這道閘門(self):
+        self.assertNotIn("relative_weakness", gates.DEFAULTS)
+
+    def test_合法設定讀得到(self):
+        self.assertEqual(self._load({"relative_weakness": self.RW})["relative_weakness"], self.RW)
+
+    def test_缺鍵或非比例直接報錯(self):
+        for bad in ({"index_within": 0.03}, {"index_within": 3, "stock_below": 0.1},
+                    {"index_within": "x", "stock_below": 0.1}, [0.03, 0.1]):
+            with self.assertRaises(ValueError):
+                self._load({"relative_weakness": bad})
+
+    def test_複盤層改動或刪除不通過(self):
+        before = json.dumps({**gates.DEFAULTS, "relative_weakness": self.RW})
+        for after in ({**gates.DEFAULTS},
+                      {**gates.DEFAULTS, "relative_weakness": {**self.RW, "stock_below": 0.2}}):
+            ok, why = gates.intact(before, json.dumps(after))
+            self.assertFalse(ok)
+            self.assertTrue(any("relative_weakness" in w for w in why))
+
+    def test_沒動就通過(self):
+        text = json.dumps({**gates.DEFAULTS, "relative_weakness": self.RW})
+        self.assertEqual(gates.intact(text, text), (True, []))

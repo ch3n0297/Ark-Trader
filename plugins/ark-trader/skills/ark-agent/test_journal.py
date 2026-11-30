@@ -957,3 +957,74 @@ class TestDecisionDocumentation(unittest.TestCase):
         d = {**decision([]), "rationale": "", "rules_applied": [], "news_used": []}
         pk = {**PACKET, "discipline": {**PACKET["discipline"], "adjust_required_before_buy": False}}
         self.assertTrue(any("rationale" in x for x in journal.check_decision(d, pk, ENVELOPE)))
+
+
+def _bars(closes):
+    return [{"date": f"d{i}", "close": c} for i, c in enumerate(closes)]
+
+
+class TestRelativeWeaknessGate(unittest.TestCase):
+    """大盤在高點、個股自己跌深：個股桶買單不放行。門檻由 gates.json 給，沒設就不驗。"""
+    RW = {"index_within": 0.03, "stock_below": 0.10}
+    ENV = {**ENVELOPE,
+           "tracks": {**ENVELOPE["tracks"],
+                      "satellite": {**ENVELOPE["tracks"]["satellite"], "remaining": 100000.0}},
+           "satellite": {**ENVELOPE["satellite"], "relative_weakness": RW}}
+
+    def packet(self, index_now, stock_now, index_bars=None, stock_bars=None):
+        return {**LOSS_PACKET, "market": {
+            "quotes": {**LOSS_PACKET["market"]["quotes"],
+                       "0050": {"close": index_now}, "6274": {"close": stock_now}},
+            "recent_daily": {
+                "0050": _bars([100.0] * 19 + [index_now]) if index_bars is None else index_bars,
+                "6274": _bars([100.0] * 19 + [stock_now]) if stock_bars is None else stock_bars}}}
+
+    def validate(self, packet, env=None, order=None):
+        order = order or sat(buy(code="6274", qty=100, low=85.0, high=101.0))
+        return journal.validate_orders([order], packet, env or self.ENV)
+
+    def test_大盤近高且個股跌深被擋(self):
+        v = self.validate(self.packet(98.0, 88.0))
+        self.assertTrue(any("相對弱勢" in x and "6274" in x for x in v), v)
+
+    def test_違規訊息帶出兩個距離(self):
+        v = "".join(self.validate(self.packet(98.0, 88.0)))
+        self.assertIn("2.0%", v)
+        self.assertIn("12.0%", v)
+
+    def test_大盤也在回檔時放行(self):
+        self.assertEqual(self.validate(self.packet(96.0, 88.0)), [])
+
+    def test_個股沒跌深時放行(self):
+        self.assertEqual(self.validate(self.packet(98.0, 92.0)), [])
+
+    def test_門檻邊界_大盤剛好3趴不擋_個股剛好10趴要擋(self):
+        self.assertEqual(self.validate(self.packet(97.0, 88.0)), [])
+        self.assertTrue(self.validate(self.packet(98.0, 90.0)))
+
+    def test_只看近20根(self):
+        """更早的高點不算：第 21 根以前的 130 不該讓個股被判成跌深"""
+        stock = _bars([130.0] + [100.0] * 19 + [95.0])
+        self.assertEqual(self.validate(self.packet(98.0, 95.0, stock_bars=stock)), [])
+
+    def test_日線不足20根不擋(self):
+        short = _bars([100.0] * 10 + [88.0])
+        self.assertEqual(self.validate(self.packet(98.0, 88.0, stock_bars=short)), [])
+        self.assertEqual(self.validate(self.packet(98.0, 88.0, index_bars=short)), [])
+
+    def test_沒設門檻不驗(self):
+        env = {**self.ENV, "satellite": {**self.ENV["satellite"], "relative_weakness": None}}
+        self.assertEqual(self.validate(self.packet(98.0, 88.0), env), [])
+
+    def test_賣單不擋(self):
+        order = sat(sell(code="2330", qty=5, low=2370.0, high=2390.0))
+        pk = self.packet(98.0, 88.0)
+        pk["market"]["recent_daily"]["2330"] = _bars([3000.0] * 19 + [2380.0])
+        self.assertEqual(self.validate(pk, order=order), [])
+
+    def test_主軌買單不擋(self):
+        pk = self.packet(98.0, 88.0)
+        pk["market"]["recent_daily"]["00876"] = _bars([100.0] * 19 + [80.0])
+        pk["market"]["quotes"]["00876"] = {"close": 80.0}
+        v = journal.validate_orders([buy()], pk, self.ENV)
+        self.assertFalse(any("相對弱勢" in x for x in v), v)

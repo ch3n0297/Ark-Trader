@@ -490,6 +490,7 @@ def build_envelope(packet, assigned, equity_points, satellite_exits, calendar,
             "candidates": stop_candidates_or_none(
                 config, lambda: stop_loss_candidates(resolved, positions, stop_loss)),
             "gates": {k: g[k] for k in gates_mod.BOUNDS} if g else None,
+            "relative_weakness": g.get(gates_mod.RELATIVE_WEAKNESS),
             "name_cap_value": total * g["name_cap"] if g else None,
             "sector_cap_value": total * g["sector_cap"] if g else None,
             "sectors": sectors,

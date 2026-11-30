@@ -29,6 +29,21 @@ BOUNDS = {
 }
 _EPS = 1e-9
 
+# 相對弱勢閘門（選用，預設沒有）：大盤距 20 日最高收盤不到 index_within、個股卻比自己的
+# 20 日最高收盤低 stock_below 以上時，個股桶不買。使用者設定，複盤層不可改。
+RELATIVE_WEAKNESS = "relative_weakness"
+_RW_KEYS = ("index_within", "stock_below")
+
+
+def relative_weakness_violations(g):
+    rw = g.get(RELATIVE_WEAKNESS)
+    if rw is None:
+        return []
+    ok = isinstance(rw, dict) and all(
+        isinstance(rw.get(k), (int, float)) and not isinstance(rw.get(k), bool)
+        and math.isfinite(rw[k]) and 0 < rw[k] < 1 for k in _RW_KEYS)
+    return [] if ok else [f"{RELATIVE_WEAKNESS}={rw!r} 必須是含 {'、'.join(_RW_KEYS)} 的物件，值為 0～1 之間的比例"]
+
 
 def default_path():
     """`ARK_GATES`；否則跟著準則檔放（複盤層的自動放行只涵蓋準則檔所在目錄）。"""
@@ -72,7 +87,7 @@ def load(path=None):
     if not isinstance(data, dict):
         raise ValueError(f"{path}：頂層必須是物件，不是 {type(data).__name__}")
     merged = {**DEFAULTS, **data}
-    bad = range_violations(merged)
+    bad = range_violations(merged) + relative_weakness_violations(merged)
     if bad:
         raise ValueError(f"{path}：" + "；".join(bad))
     return merged
@@ -86,11 +101,13 @@ def intact(before_text, after_text):
         return False, [f"gates.json 不是合法 JSON：{e}"]
     if not isinstance(after, dict):
         return False, ["gates.json 頂層必須是物件"]
-    problems = range_violations({**DEFAULTS, **after})
+    problems = range_violations({**DEFAULTS, **after}) + relative_weakness_violations(after)
     if before_text.strip():
         try:
             before = json.loads(before_text)
             if isinstance(before, dict):
+                if before.get(RELATIVE_WEAKNESS) != after.get(RELATIVE_WEAKNESS):
+                    problems.append(f"{RELATIVE_WEAKNESS} 由使用者設定，複盤不可改動或刪除")
                 problems += step_violations({**DEFAULTS, **before}, {**DEFAULTS, **after})
         except ValueError:
             pass

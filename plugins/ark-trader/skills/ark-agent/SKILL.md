@@ -324,7 +324,9 @@ evaluate 只輸出點估計＋樣本數＋pending 筆數；60 日前瞻報酬要
 - `tracks.py` — 軌道歸屬（core／satellite／inherited／frozen），決定每個部位適用哪套規則
 - `equity.py` — 每日淨值曲線與熔斷判定（基準為歷史峰值，非期初本金）
 - `risk.py` — 風控層：熔斷、軌道配額、衛星軌停損、金額上限 → 執行邊界 envelope
-- `gates.py` — 個股桶閘門（預設、區間、步幅、檔案驗證）；閘門檔 gates.json 預設放在準則檔旁
+- `gates.py` — 個股桶閘門（預設、區間、步幅、檔案驗證）；閘門檔 gates.json 預設放在準則檔旁。
+  選用的 `relative_weakness`（`{"index_within": 0.03, "stock_below": 0.10}`；預設沒有）：基準距 20 日最高收盤不到
+  `index_within`、個股卻比自己的 20 日最高收盤低 `stock_below` 以上時，journal 拒絕該個股桶買單；由使用者設定，複盤不可改
 - `execute.py` — 下單層：股數→張數換算、價格檔位對齊、送出前檢查、`place_order`
 - `daily.py` — 每日編排（decide／settle／trade／review／check），順序寫死；launchd 的進入點
 - `schedule.py` — 由 `launchd/*.plist.in` 範本產生並載入／移除排程（`install.sh schedule` 呼叫）
