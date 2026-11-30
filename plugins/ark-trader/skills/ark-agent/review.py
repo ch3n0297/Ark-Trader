@@ -183,6 +183,8 @@ def _decision_case(decision, fill_entry, order_rows, adherence_row, context=None
         "rationale": decision.get("rationale", ""),
         "news_used": decision.get("news_used", []),
         "rules_applied": decision.get("rules_applied", []),
+        "rule_feedback": decision.get("rule_feedback", []),
+        "refs_read": decision.get("refs_read", []),
         "orders": orders,
         "unfilled": (fill_entry or {}).get("unfilled", []),
         "adherence": adherence_row,
@@ -362,6 +364,25 @@ def _render_context(ctx, orders):
     return out
 
 
+def _as_list(v):
+    return v if isinstance(v, list) else [v] if v else []
+
+
+def _render_feedback(c):
+    """決策層對準則的回報與它讀過的參考。欄位是模型自己填的，格式不保證——
+    照印得出來的印，不讓一筆寫歪的回報弄壞整份報告。"""
+    out = []
+    for f in _as_list(c.get("rule_feedback")):
+        if isinstance(f, dict):
+            out.append(f"準則回報：{f.get('rule', '?')}〔{f.get('kind', '?')}〕{f.get('note', '')}")
+        else:
+            out.append(f"準則回報：{f}")
+    refs = _as_list(c.get("refs_read"))
+    if refs:
+        out.append(f"讀過的參考：{'、'.join(str(r) for r in refs)}")
+    return out
+
+
 def render(cases, perf, horizon):
     out = []
     for c in cases:
@@ -382,6 +403,7 @@ def render(cases, perf, horizon):
                    + (f"　⚠️ {'、'.join(flags)}" if flags else ""))
         if c["rules_applied"]:
             out.append(f"採用準則：{'、'.join(c['rules_applied'])}")
+        out += _render_feedback(c)
         out += _render_process(c)
         out += _render_context(c.get("context"), c["orders"])
         out.append(f"\n當時的判斷：{c['rationale']}")

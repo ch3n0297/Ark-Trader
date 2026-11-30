@@ -433,6 +433,17 @@ class TestDecidePromptFieldSemantics(unittest.TestCase):
                        "lamp_exits", "確認無燈號", "unknown", "未經複盤", "只適用減碼"):
             self.assertIn(needle, text)
 
+    def test_決策提示要求依前提套用準則並回報(self):
+        text = daily.render_prompt(self.text("decide.md"), "P", "E", "D", "2026-10-12")
+        for needle in ("前提不成立時", "rule_feedback", "refs_read", "premise_unmet",
+                       "不能用來放寬硬邊界"):
+            self.assertIn(needle, text)
+
+    def test_複盤提示要求處理準則回報並維持前提原因欄位(self):
+        text = daily.render_review_prompt(self.text("review.md"), "R", "RULES", "DOC", "2026-10-09")
+        for needle in ("準則回報", "**前提**", "**原因**", "**前提不成立時**"):
+            self.assertIn(needle, text)
+
     def test_複盤提示要求處理待複盤事項(self):
         text = daily.render_review_prompt(self.text("review.md"), "R", "RULES", "DOC", "2026-10-09")
         self.assertIn("待複盤事項", text)
