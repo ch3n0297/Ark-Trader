@@ -752,3 +752,18 @@ class TestSatelliteStopFromEnv(unittest.TestCase):
 
     def test_預設照常算停損候選(self):
         self.assertEqual(risk.stop_candidates_or_none({}, lambda: ["2324"]), ["2324"])
+
+
+class TestRelativeWeaknessInEnvelope(unittest.TestCase):
+    def _env(self, g):
+        return risk.build_envelope(
+            packet=make_packet(suggested_ratio=70.0, stock_value=180000.0, cash=20000.0),
+            assigned=ASSIGNED, equity_points=[], satellite_exits=[], calendar=CALENDAR,
+            today="2026-08-11", effective_max_names=2, max_names_history=[2],
+            config=risk.DEFAULTS, gates=g)
+
+    def test_有設就帶進envelope_沒設是None(self):
+        rw = {"index_within": 0.03, "stock_below": 0.10}
+        self.assertEqual(self._env({**gates.DEFAULTS, "relative_weakness": rw})
+                         ["satellite"]["relative_weakness"], rw)
+        self.assertIsNone(self._env(dict(gates.DEFAULTS))["satellite"]["relative_weakness"])
