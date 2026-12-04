@@ -451,6 +451,33 @@ class TestParseLayoutLine(unittest.TestCase):
         self.assertIsNone(ark.parse_layout_line(""))
 
 
+# v1.11.0（2026-12-03 更新）在漲跌幅與即時淨值之間多了一組「值, 百分比」兩欄，尾端變 10 欄。
+# 三筆取自 2026-12-04 decide 失敗日誌（同一列、不同時點）；新上市的 00420A 該兩欄是「-, -%」。
+LAYOUT_LINES_V111 = (
+    "主動野村亞洲科技, 00420A, 價值, 11.5, ▲0.2(1.77%), -, -%, 11.49, 0.09%, 5, 489, 58, 5,631",
+    "主動野村亞洲科技, 00420A, 價值, 11.39, ▲0.09(0.8%), -, -%, 11.44, 0.09%, 5, 485, 57, 5,535",
+    "主動野村亞洲科技, 00420A, 價值, 11.35, ▲0.05(0.44%), -, -%, 11.37, 0%, 5, 489, 57, 5,551",
+)
+
+
+class TestParseLayoutLineV111(unittest.TestCase):
+    def test_多出的兩欄不影響其餘欄位(self):
+        row = ark.parse_layout_line(LAYOUT_LINES_V111[0])
+        self.assertEqual((row.code, row.tiers), ("00420A", ("價值",)))
+        self.assertEqual((row.price, row.change, row.nav), (11.5, "▲0.2(1.77%)", 11.49))
+        self.assertAlmostEqual(row.premium, 0.09)
+        self.assertEqual((row.tier_qty, row.tier_amount), (5, 58.0))
+        self.assertEqual((row.risk_qty, row.risk_amount), (489, 5631.0))
+
+    def test_真實資料通過一致性檢查(self):
+        for s in LAYOUT_LINES_V111:
+            self.assertTrue(ark.layout_is_consistent(ark.parse_layout_line(s)), s)
+
+    def test_收集時不拒絕(self):
+        found, rejected = ark.collect_layout_rows([(152.0, LAYOUT_LINES_V111[0])], [])
+        self.assertEqual((list(found), rejected), (["00420A"], []))
+
+
 class TestCollectLayoutRows(unittest.TestCase):
     """read_layout 每一屏的收集邏輯：新舊版面都要能讀，讀不出來的列要被拒絕而不是靜默略過。"""
 

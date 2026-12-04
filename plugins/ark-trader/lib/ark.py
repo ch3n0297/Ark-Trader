@@ -21,6 +21,7 @@ LAYOUT_ROW_H = 54     # 布局自選頁每列高度
 LAYOUT_SPLIT = 20     # 同一列內上下兩排的分界（相對列頂）
 TAIL_FIELDS = 7       # 調節庫存頁尾端固定欄位數（見 parse_holding）
 LAYOUT_LINE_FIELDS = 8   # v1.8.0 起布局自選頁單行文字的尾端固定欄位數（見 parse_layout_line）
+LAYOUT_LINE_FIELDS_V111 = 10   # v1.11.0 在漲跌幅與即時淨值之間多兩欄
 KIND_TAILS = ("股", "資", "券")   # 「現股／融資／融券」在 desc 中被換行拆成兩半
 PRICE_TOL = 0.005     # 均價比對容差（sync 與 analyze 共用）
 
@@ -239,17 +240,27 @@ def parse_layout_line(desc):
     欄位順序（依表頭）：名稱, 代號, [位階…], 股價, 漲跌幅, 即時淨值, 折溢價%,
     位階股數, 風控股數, 位階布局金額, 風控布局金額。位階可有零到多個，
     故從尾端定位固定 8 欄。舊版的名稱列（「名稱, 代號, 位階」）欄位不足回 None。
+
+    v1.11.0（2026-12-03）在漲跌幅與即時淨值之間插入一組「值, 百分比」，尾端變 10 欄。
+    先試 10 欄：舊版列用 10 欄切，開頭會落在位階文字上而 ValueError（或欄數不足），
+    不會被誤讀成新版。
     """
     parts = split_fields(desc or "")
-    if len(parts) < LAYOUT_LINE_FIELDS + 2:
+    return (_layout_tail(parts, LAYOUT_LINE_FIELDS_V111)
+            or _layout_tail(parts, LAYOUT_LINE_FIELDS))
+
+
+def _layout_tail(parts, n):
+    """從尾端 n 欄解析：前兩欄是股價、漲跌幅，後六欄固定是淨值…風控布局金額。"""
+    if len(parts) < n + 2:
         return None
-    t = parts[-LAYOUT_LINE_FIELDS:]
+    t = parts[-n:]
     try:
         return Layout(
-            code=parts[1], tiers=tuple(parts[2:-LAYOUT_LINE_FIELDS]),
-            price=num(t[0]), change=t[1], nav=num(t[2]), premium=num(t[3]),
-            tier_qty=int(num(t[4])), risk_qty=int(num(t[5])),
-            tier_amount=num(t[6]), risk_amount=num(t[7]),
+            code=parts[1], tiers=tuple(parts[2:-n]),
+            price=num(t[0]), change=t[1], nav=num(t[-6]), premium=num(t[-5]),
+            tier_qty=int(num(t[-4])), risk_qty=int(num(t[-3])),
+            tier_amount=num(t[-2]), risk_amount=num(t[-1]),
         )
     except ValueError:
         return None
