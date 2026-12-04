@@ -244,12 +244,28 @@ def pending_seqnos(results, statuses):
             and status_name(statuses.get(r["seqno"], "")) not in TERMINAL_STATUSES]
 
 
+# 盤中零股 13:30 收盤，之後刪單券商回「非委託時間」。留 5 分給輪詢間隔與逐腿刪單。
+CANCEL_CUTOFF = dt.time(13, 25)
+
+
+def capped_wait(minutes, now, cutoff=CANCEL_CUTOFF):
+    """等待分鐘數封頂在刪單截止前；已過截止回 0（看一次狀態就刪）。
+
+    交易窗開到 13:00，加上決策層 5–11 分與預設等 30 分，正常時窗內也會跨過收盤。
+    """
+    left = (dt.datetime.combine(now.date(), cutoff) - now).total_seconds() / 60
+    return max(0, min(minutes, left))
+
+
 def wait_for_fills(api, results, minutes, poll_seconds=20,
                    clock=time.monotonic, sleep=time.sleep):
-    """輪詢委託直到全部終態或逾時；逾時仍掛著的腿刪單。回傳 (statuses, 刪單的 seqno)。
+    """輪詢委託直到全部終態或逾時；逾時仍掛著的腿刪單。
+    回傳 (statuses, 刪單的 seqno, {刪單被拒的 seqno: 錯誤})。
 
     成交後要立刻結算當日（daily.py trade），「交易完成」必須有明確定義：
     每一腿都成交或已刪。逾時不追價——R-008 的精神，也讓結算後不會再有帳外變化。
+    刪單被拒不中止：收盤後被拒的單已不會再成交；盤中被拒的若之後成交，
+    隔日決策包對帳會發現差異。拋出去反而讓刪單紀錄與當日結算都不見。
     """
     deadline = clock() + minutes * 60
     while True:
@@ -258,21 +274,25 @@ def wait_for_fills(api, results, minutes, poll_seconds=20,
         statuses = {s: status_name(t.status.status) for s, t in trades.items()}
         pending = pending_seqnos(results, statuses)
         if not pending:
-            return statuses, []
+            return statuses, [], {}
         if clock() >= deadline:
             break
         sleep(poll_seconds)
 
-    cancelled = []
+    cancelled, errors = [], {}
     for seqno in pending:
         trade = trades.get(seqno)
         if trade is None:
             continue
-        api.cancel_order(trade)
+        try:
+            api.cancel_order(trade)
+        except Exception as e:                                    # noqa: BLE001
+            errors[seqno] = f"{type(e).__name__}: {e}"
+            continue
         cancelled.append(seqno)
     api.update_status(api.stock_account)
     statuses = {t.order.seqno: status_name(t.status.status) for t in api.list_trades()}
-    return statuses, cancelled
+    return statuses, cancelled, errors
 
 
 # ---------------------------------------------------------------- CLI
@@ -336,7 +356,8 @@ def main():
     api = sj.Shioaji(simulation=args.backend == "simulation")
     api.login(api_key=os.environ["SHIOAJI_API_KEY"],
               secret_key=os.environ["SHIOAJI_SECRET_KEY"])
-    statuses, cancelled = {}, []
+    statuses, cancelled, cancel_errors = {}, [], {}
+    wait = args.wait
     try:
         if args.backend == "live":
             activate_ca(api, os.environ["SHIOAJI_CA_PATH"],
@@ -354,7 +375,13 @@ def main():
             "decision_lock": decision["lock"], "legs": results,
             **({"channel": "after_hours_odd"} if args.after_hours else {})})
         if args.wait:
-            statuses, cancelled = wait_for_fills(api, results, args.wait)
+            # 盤後零股 14:30 才撮合、收單到 14:30，不套盤中的刪單截止
+            if not args.after_hours:
+                wait = capped_wait(args.wait, dt.datetime.now())
+            if wait < args.wait:
+                print(f"等待成交封頂 {wait:.1f} 分（{CANCEL_CUTOFF:%H:%M} 前刪單，"
+                      f"收盤後券商不收刪單）")
+            statuses, cancelled, cancel_errors = wait_for_fills(api, results, wait)
     finally:
         api.logout()
 
@@ -363,7 +390,7 @@ def main():
             "type": "cancel", "date": date,
             "ts": dt.datetime.now().replace(microsecond=0).isoformat(),
             "decision_lock": decision["lock"], "seqnos": cancelled,
-            "reason": f"送單後 {args.wait:g} 分未成交，刪單以便當日結算"})
+            "reason": f"送單後 {wait:.1f} 分未成交，刪單以便當日結算"})
 
     ok = sum(1 for r in results if r["ok"])
     print(f"{'✅' if ok == len(results) else '⚠️'} 送出 {ok}/{len(results)} 腿"
@@ -374,6 +401,8 @@ def main():
         if r["ok"] and args.wait:
             final = statuses.get(r["seqno"], "?")
             detail += f" → {final}" + ("（已刪單）" if r["seqno"] in cancelled else "")
+            if r["seqno"] in cancel_errors:
+                detail += f"（⚠️ 刪單被拒：{cancel_errors[r['seqno']]}）"
         print(f"  {mark} {r['action']} {r['code']} {r['shares']} 股 @ {r['price']}"
               f"　{detail}")
     return 0 if ok == len(results) else 1
