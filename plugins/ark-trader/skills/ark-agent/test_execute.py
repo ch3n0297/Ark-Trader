@@ -4,6 +4,7 @@
 兩處出錯都不會被上游的紀律驗證攔到——journal 只看股數與代號，看不到
 最後送進 API 的那組參數。
 """
+import datetime as dt
 import types
 import unittest
 
@@ -272,6 +273,19 @@ class FakeApi:
         self.cancelled.append(trade.order.seqno)
 
 
+class RefusingApi(FakeApi):
+    """收盤後的券商：`refuse` 裡的腿刪單時拋例外（shioaji 拋 BadRequestError）"""
+
+    def __init__(self, timeline, refuse):
+        super().__init__(timeline)
+        self.refuse = refuse
+
+    def cancel_order(self, trade):
+        if trade.order.seqno in self.refuse:
+            raise RuntimeError("StatusCode: 400, Detail: 非委託時間")
+        super().cancel_order(trade)
+
+
 RESULTS = [{"code": "2330", "action": "sell", "seqno": "A1", "ok": True},
            {"code": "0056", "action": "sell", "seqno": "A2", "ok": True},
            {"code": "0050", "action": "buy", "ok": False, "error": "拒單"}]
@@ -305,8 +319,8 @@ class TestWaitForFills(unittest.TestCase):
     def test_全部成交就立刻回傳不睡(self):
         api = FakeApi([{"A1": "OrderStatus.Filled", "A2": "OrderStatus.Filled"}])
         clock, sleep, sleeps = self.clock_and_sleep()
-        statuses, cancelled = execute.wait_for_fills(api, RESULTS, 30, poll_seconds=20,
-                                                     clock=clock, sleep=sleep)
+        statuses, cancelled, _ = execute.wait_for_fills(api, RESULTS, 30, poll_seconds=20,
+                                                        clock=clock, sleep=sleep)
         self.assertEqual(cancelled, [])
         self.assertEqual(sleeps, [])
         self.assertEqual(statuses["A1"], "Filled")
@@ -315,19 +329,53 @@ class TestWaitForFills(unittest.TestCase):
         api = FakeApi([{"A1": "OrderStatus.Submitted", "A2": "OrderStatus.Submitted"},
                        {"A1": "OrderStatus.Filled", "A2": "OrderStatus.Filled"}])
         clock, sleep, sleeps = self.clock_and_sleep()
-        _, cancelled = execute.wait_for_fills(api, RESULTS, 30, poll_seconds=20,
-                                              clock=clock, sleep=sleep)
+        _, cancelled, _ = execute.wait_for_fills(api, RESULTS, 30, poll_seconds=20,
+                                                 clock=clock, sleep=sleep)
         self.assertEqual(cancelled, [])
         self.assertEqual(sleeps, [20])
 
     def test_逾時仍未成交的腿刪單(self):
         api = FakeApi([{"A1": "OrderStatus.Filled", "A2": "OrderStatus.Submitted"}])
         clock, sleep, sleeps = self.clock_and_sleep()
-        _, cancelled = execute.wait_for_fills(api, RESULTS, 1, poll_seconds=20,
-                                              clock=clock, sleep=sleep)
+        _, cancelled, errors = execute.wait_for_fills(api, RESULTS, 1, poll_seconds=20,
+                                                      clock=clock, sleep=sleep)
         self.assertEqual(cancelled, ["A2"])
         self.assertEqual(api.cancelled, ["A2"])
+        self.assertEqual(errors, {})
         self.assertEqual(sleeps, [20, 20, 20])
+
+    def test_刪單被拒不中止其餘腿(self):
+        """2026-12-04：收盤後刪單，券商回「非委託時間」拋例外，整支 execute 崩潰、
+        cancel 紀錄沒寫、當日結算沒跑。一腿被拒要記下來，其餘照刪。"""
+        api = RefusingApi([{"A1": "OrderStatus.Submitted", "A2": "OrderStatus.Submitted"}],
+                          refuse={"A1"})
+        clock, sleep, sleeps = self.clock_and_sleep()
+        statuses, cancelled, errors = execute.wait_for_fills(api, RESULTS, 0, poll_seconds=20,
+                                                             clock=clock, sleep=sleep)
+        self.assertEqual(cancelled, ["A2"])
+        self.assertEqual(api.cancelled, ["A2"])
+        self.assertEqual(list(errors), ["A1"])
+        self.assertIn("非委託時間", errors["A1"])
+        self.assertEqual(sleeps, [])
+        self.assertEqual(statuses["A1"], "Submitted")
+
+
+class TestCappedWait(unittest.TestCase):
+    """盤中零股 13:30 收盤，之後刪單會被拒——等待一律在刪單截止（13:25）前結束。
+    交易窗開到 13:00，加上決策層 5–11 分與等待 30 分，正常時窗內也會跨過收盤。"""
+
+    def at(self, h, m, s=0):
+        return dt.datetime(2026, 12, 4, h, m, s)
+
+    def test_離截止還久照原分鐘數(self):
+        self.assertEqual(execute.capped_wait(30, self.at(10, 0)), 30)
+
+    def test_會跨過截止就封頂到截止(self):
+        """2026-12-04 實例：13:17:38 開始等 30 分，原本 13:47 才刪單"""
+        self.assertAlmostEqual(execute.capped_wait(30, self.at(13, 17, 38)), 7 + 22 / 60)
+
+    def test_已過截止不等(self):
+        self.assertEqual(execute.capped_wait(30, self.at(13, 28)), 0)
 
 
 if __name__ == "__main__":
