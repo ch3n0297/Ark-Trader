@@ -840,6 +840,40 @@ class TestParseHoldingV180(unittest.TestCase):
         self.assertIsNone(sync.parse_holding(odd))
 
 
+# v1.11.0（2026-12-03）起，漲跌幅之後多了「目標價, 上漲空間」兩欄（無目標價時是「-, -%」），
+# 建議調節兩欄接在其後。調節日四欄並存，舊解析整列回 None，2026-12-17 decide 因此
+# 等不到台股庫存列表、三次逾時未交易。調節日三筆取自當日實機；非調節日由同列去掉建議調節。
+V1110_ADJUST = ("儒鴻, 1476, 現\n股, 398.5, ▲12(3.1%), 440, 10.41%, ≥ 3,188, ≥ 8, 4,374"
+                "\n12, 4,782, +408\n+9.33%, +144, 364.5")
+V1110_ADJUST_TIER = ("兆豐金, 2886, 價值, 現\n股, 46.1, ▼0.85(-1.81%), 52.87, 14.69%, ≥ 1,660, ≥ 36, 3,110"
+                     "\n66, 3,043, -67\n-2.16%, -56, 47.12")
+V1110_ADJUST_NO_TARGET = ("兆豐洲際半導體, 00911, 現\n股, 43.63, ▲2.3(5.56%), -, -%, ≥ 393, ≥ 9, 1,138"
+                          "\n20, 873, -265\n-23.32%, +46, 56.9")
+V1110_NO_SUGGEST = ("儒鴻, 1476, 現\n股, 398.5, ▲12(3.1%), 440, 10.41%, 4,374"
+                    "\n12, 4,782, +408\n+9.33%, +144, 364.5")
+
+
+class TestParseHoldingV1110(unittest.TestCase):
+    def test_調節日目標價與建議調節四欄並存(self):
+        h = sync.parse_holding(V1110_ADJUST)
+        self.assertEqual((h.code, h.qty, h.price, h.cost, h.value), ("1476", 12, 364.5, 4374.0, 4782.0))
+        self.assertEqual((h.suggest_amount, h.suggest_qty), (3188.0, 8))
+
+    def test_調節日帶位階(self):
+        h = sync.parse_holding(V1110_ADJUST_TIER)
+        self.assertEqual((h.code, h.tiers, h.suggest_qty), ("2886", ("價值",), 36))
+
+    def test_無目標價的橫線欄同樣略過(self):
+        h = sync.parse_holding(V1110_ADJUST_NO_TARGET)
+        self.assertEqual((h.code, h.qty, h.suggest_amount, h.suggest_qty), ("00911", 20, 393.0, 9))
+
+    def test_非調節日的目標價不被當成建議調節(self):
+        h = sync.parse_holding(V1110_NO_SUGGEST)
+        self.assertEqual((h.code, h.qty), ("1476", 12))
+        self.assertIsNone(h.suggest_amount)
+        self.assertIsNone(h.suggest_qty)
+
+
 class FakePostureAx:
     """模擬 1.8.x 的運算頁：輸入面板在固定儀表板下方的可捲區，App 預設捲到最底的
     摘要區。欄位被儀表板蓋住時 AXPress 不會開鍵盤，之後的座標點擊全部落到別處
