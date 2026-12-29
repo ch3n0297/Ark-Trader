@@ -270,15 +270,26 @@ def _layout_tail(parts, n):
         return None
 
 
+def layout_row_unquoted(desc):
+    """App 還沒有股價可顯示的列：股價「-」緊接漲跌幅「(-%)」，尾端四個股數／金額欄整組不出現。
+
+    冷門 ETF 開盤後遲遲沒有成交就會這樣（00886 於 2026-12-29 首筆成交在 12:43）。
+    """
+    return split_fields(desc or "")[-6:-4] == ["-", "(-%)"]
+
+
 def collect_layout_rows(names, cells):
     """把一屏的名稱列與儲存格解析成 {代號: Layout}，回傳 (found, rejected)。
 
     v1.8.0 起整列是一段文字（cells 用不到），之前是名稱列＋座標對回的儲存格；
     兩種都試。像資料列卻解析不出、或風控股數對不上的列進 rejected——
     1.8.0 改版時舊解析器一列都認不得、也不報錯，整頁靜默讀成 0 檔。
+    還沒有股價的列兩邊都不進，由 read_layout 警告。
     """
     found, rejected = {}, []
     for row_top, desc in names:
+        if layout_row_unquoted(desc):
+            continue
         row = parse_layout_line(desc)
         if row is None:
             upper, lower = split_layout_cells(cells, row_top)
@@ -749,13 +760,14 @@ def read_layout(ax, pid, watchlist=None):
         raise RuntimeError("讀不到 ARK 視窗位置")
     tab_top = pos[1] + size[1] - 60
 
-    found, rejected = {}, []
+    found, rejected, unquoted = {}, [], {}
 
     def collect():
         names, cells = layout_elements(ax, ax.window(pid), tab_top, pos[0])
         ok, bad = collect_layout_rows(names, cells)
         found.update(ok)
         rejected.extend(bad)
+        unquoted.update({split_fields(d)[1]: d for _y, d in names if layout_row_unquoted(d)})
 
     def probe():
         names, _cells = layout_elements(ax, ax.window(pid), tab_top, pos[0])
@@ -773,6 +785,13 @@ def read_layout(ax, pid, watchlist=None):
             f"有 {len(set(rejected))} 列解析不出、或風控股數對不上「風控布局金額 ÷ 股價」，"
             f"欄位格式可能已變動。樣本：{sorted(set(rejected))[0]!r}"
         )
+    skipped = sorted(set(unquoted) - set(found))
+    if skipped and not found:
+        raise ParseFailed(f"布局自選 {len(skipped)} 檔全部沒有股價，行情可能沒進來："
+                          f"{', '.join(skipped)}")
+    if skipped:
+        print(f"  ⚠️ {len(skipped)} 檔還沒有股價，今日不列入買進候選：{', '.join(skipped)}",
+              flush=True)
     return LayoutView(current, found)
 
 

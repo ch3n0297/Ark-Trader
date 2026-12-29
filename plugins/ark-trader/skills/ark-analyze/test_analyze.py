@@ -1,4 +1,6 @@
 """ark-analyze 純邏輯測試（不需要 ARK 執行中，任何平台可跑）"""
+import contextlib
+import io
 import unittest
 
 import analyze
@@ -478,6 +480,30 @@ class TestParseLayoutLineV111(unittest.TestCase):
         self.assertEqual((list(found), rejected), (["00420A"], []))
 
 
+# 當日開盤後還沒收到成交的冷門 ETF：股價「-」、漲跌「(-%)」，且 App 不給尾端四個股數／金額欄。
+# 取自 2026-12-28、12-29 decide 失敗日誌（這一列讓整頁 ParseFailed，兩天都未交易）。
+LAYOUT_LINES_UNQUOTED = (
+    "永豐美國科技, 00886, 價值, 升溫, -, (-%), 55.65, -%, 49.57, -0.59%",
+    "永豐美國科技, 00886, 價值, 升溫, -, (-%), 55.65, -%, 49.4, -0.24%",
+)
+
+
+class TestLayoutRowUnquoted(unittest.TestCase):
+    def test_無股價的列認得出來(self):
+        for s in LAYOUT_LINES_UNQUOTED:
+            self.assertTrue(ark.layout_row_unquoted(s), s)
+
+    def test_正常列與殘缺列不算無股價(self):
+        garbled = "富邦科技, 0052, 價值, 61, ▲0.45(0.74%), 61.16, -0.26%, 23, 927, 1,403, x"
+        for s in (LAYOUT_LINE, LAYOUT_LINE_TWO_TIERS, *LAYOUT_LINES_V111, garbled, "", None):
+            self.assertFalse(ark.layout_row_unquoted(s), s)
+
+    def test_收集時略過而不是拒絕(self):
+        rows = [(152.0, LAYOUT_LINES_UNQUOTED[0]), (200.0, LAYOUT_LINE)]
+        found, rejected = ark.collect_layout_rows(rows, [])
+        self.assertEqual((list(found), rejected), (["0052"], []))
+
+
 class TestCollectLayoutRows(unittest.TestCase):
     """read_layout 每一屏的收集邏輯：新舊版面都要能讀，讀不出來的列要被拒絕而不是靜默略過。"""
 
@@ -595,3 +621,19 @@ class TestReadLayoutScrollsWithoutMouse(unittest.TestCase):
         view = self._read(fake)
         self.assertEqual(set(view.rows), {"0052", "0053", "00631L", "0050", "0056"})
         self.assertEqual(fake.page_calls[0], "AXScrollUpByPage")
+
+    def test_無股價的列略過並警告_其餘照讀(self):
+        fake = FakeLayoutPageAx()
+        fake.ROWS = [LAYOUT_LINES_UNQUOTED[0], *FakeLayoutPageAx.ROWS]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            view = self._read(fake)
+        self.assertEqual(set(view.rows), {"0052", "0053", "00631L", "0050", "0056"})
+        self.assertIn("00886", out.getvalue())
+
+    def test_全部沒有股價仍要報錯(self):
+        """整頁都沒有股價不是冷門股，是行情沒進來——不能靜默讀成 0 檔。"""
+        fake = FakeLayoutPageAx()
+        fake.ROWS = [LAYOUT_LINES_UNQUOTED[0]]
+        with self.assertRaises(ark.ParseFailed):
+            self._read(fake)
